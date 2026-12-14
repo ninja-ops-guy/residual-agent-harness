@@ -6,7 +6,7 @@
 # - Defaults the Command Station to loopback-only access
 set -euo pipefail
 
-REPO_DIR="$(cd -- "$(dirname -- "\${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 VENV_DIR="${RESIDUAL_VENV:-$DATA_HOME/residual/venv}"
