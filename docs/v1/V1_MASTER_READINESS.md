@@ -1,6 +1,6 @@
 # RESIDUAL v1 master remaining-work list
 
-**Current review-only view: 2026-12-14. Canonical review-only branch: `docs/v1-master-readiness-current-r1`. No release authority.**
+**Current review-only view: 2026-12-23. Canonical review-only branch: `docs/v1-master-readiness-current-r1`. No release authority.**
 
 Historical append-only evidence delta: [`V1_MASTER_READINESS_DELTA_20261003T0605ET.md`](./V1_MASTER_READINESS_DELTA_20261003T0605ET.md). The current overlay below now supersedes that delta where later exact-head #516/WebVM evidence is recorded; the delta remains retained chronology rather than current authority.
 
@@ -18,6 +18,14 @@ This is the current entry point for v1 convergence, replacing the stale #416-era
 - Sources marked **retained** below are previous exact-head records, not newly executed or independently requalified in this pass. Author reports, submitted reviews, owner decisions, hosted tests and private operational evidence remain distinct.
 - No percentage substitutes for satisfied applicable gates. No row is promoted to MERGED_AND_REQUALIFIED here.
 
+
+## Setup source-path follow-up — 2026-12-23
+
+**V1-REL-SETUP-574 — IN_PROGRESS for exact-head hosted verification.** [Draft #574](https://github.com/ninja-ops-guy/residual-agent-harness/pull/574) advanced from `a24f964c4a675d292d14664f6b9627495d5b9d7c` to [`e98fed46268ce28e380064ae8078a74547c57cf4`](https://github.com/ninja-ops-guy/residual-agent-harness/commit/e98fed46268ce28e380064ae8078a74547c57cf4), tree `d09d6f86ce08996d331293def705a1781d810789`, against unchanged main `8369f0dc2a93d8dcb194220b85b9aaf87d1d6df2`. This supersedes only the setup row's current head and verification status; the December 14 evidence below remains historical and is not transferred.
+
+- **Observed and reproduced:** when setup is invoked by a relative path and the shell exports `CDPATH`, the previous draft can resolve the wrong directory and capture extra output from `cd`. Acceptance: absolute, relative (including spaces), in-source and exported-`CDPATH` invocations all target the script's source directory. Clear `CDPATH` only for the existing directory lookup; the only changed files in the successor are `setup.sh` and `tests/test_setup_source_directory.py`.
+- **Verified with disposable fixtures:** `python3 -I -B tests/test_setup_source_directory.py -v` gave the original two outside-source failures on main with the three prior tests, and the added case failed on the December 14 PR head. All four source-path tests passed with the successor bytes; `bash -n setup.sh` passed. The fixture intercepts pip before installation, settings, shell profile or service changes.
+- **Still open:** exact-successor hosted checks were queued at first inspection: [Station](https://github.com/ninja-ops-guy/residual-agent-harness/actions/runs/51467180314), [clean install](https://github.com/ninja-ops-guy/residual-agent-harness/actions/runs/51467180298), [Qualification v1](https://github.com/ninja-ops-guy/residual-agent-harness/actions/runs/51467180321), and [human approval gate](https://github.com/ninja-ops-guy/residual-agent-harness/actions/runs/51467180311). Release preparation owns #574; the broader setup owner retains [#347](https://github.com/ninja-ops-guy/residual-agent-harness/pull/347). Human action: review the exact successor and applicable check receipts; preserve the source-path fix in any separately reviewed #347 reconciliation. No platform installation, RC qualification, or change to `V1_RELEASE_HOLD`.
 
 ## Release preparation delta — 2026-12-14
 
