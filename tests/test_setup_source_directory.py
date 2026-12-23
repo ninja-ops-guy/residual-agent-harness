@@ -38,13 +38,13 @@ exit 99
 
 
 class SetupSourceDirectoryTests(unittest.TestCase):
-    def _check_install_target(self, *, relative=False, from_source=False):
+    def _check_install_target(self, *, relative=False, from_source=False, cdpath=False):
         with tempfile.TemporaryDirectory(prefix="residual setup source ") as temp:
             root = Path(temp).resolve()
-            source = root / "source tree"
             caller = root / "caller tree"
-            source.mkdir()
             caller.mkdir()
+            source = (caller if cdpath else root) / "source tree"
+            source.mkdir()
             script = source / "setup.sh"
             shutil.copyfile(ROOT / "setup.sh", script)
 
@@ -68,6 +68,7 @@ class SetupSourceDirectoryTests(unittest.TestCase):
             env = dict(os.environ)
             env.pop("BASH_ENV", None)
             env.pop("ENV", None)
+            env.pop("CDPATH", None)
             env.update({
                 "PATH": str(fake_bin) + os.pathsep + os.defpath,
                 "XDG_DATA_HOME": str(root / "data"),
@@ -77,6 +78,10 @@ class SetupSourceDirectoryTests(unittest.TestCase):
                 "RESIDUAL_SETTINGS": str(settings),
                 "RESIDUAL_SETUP_TEST_TARGET": str(target),
             })
+            if cdpath:
+                search_root = root / "cdpath tree"
+                (search_root / source.name).mkdir(parents=True)
+                env["CDPATH"] = str(search_root)
             cwd = source if from_source else caller
             argument = os.path.relpath(script, cwd) if relative else str(script)
             result = subprocess.run(
@@ -100,6 +105,9 @@ class SetupSourceDirectoryTests(unittest.TestCase):
 
     def test_launch_from_source_directory_still_targets_source(self):
         self._check_install_target(relative=True, from_source=True)
+
+    def test_relative_script_path_ignores_exported_cdpath(self):
+        self._check_install_target(relative=True, cdpath=True)
 
 
 if __name__ == "__main__":
