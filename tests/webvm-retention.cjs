@@ -215,6 +215,20 @@ const root=path.resolve(__dirname,'..');
    emit({kind:'mission_started',mission_id:liveMid,data:{}});for(const frame of failedChain.frames)emit(JSON.parse(frame));emit(completion(liveMid,failedChain.root,failedBundle,failedChain.result));await tick();
    check('submission failure fences late duplicate start and replay after wrapper release',localStorage.getItem(sk)===failedTranscript&&JSON.parse(failedTranscript).turns.filter(turn=>turn.mission_id===liveMid).length===1&&noCoreAcceptance()&&noWrapperAcceptance(liveMid,failedBundle.summary)&&!document.querySelector('#mc-new-chat').disabled&&!document.querySelector('#mc-clear-evidence').disabled&&!document.querySelector('#mc-delete-chat').disabled&&!document.querySelector('#mc-remember-evidence').disabled&&!document.querySelector('#mc-run').disabled&&document.querySelector('#mc-stop').disabled);
 
+   deferHost=true;liveMid=await beginMission('Stale host finalization must not clear a new CLI mission');const staleHostMid=liveMid;
+   emit({kind:'mission_error',mission_id:staleHostMid,data:{}});
+   const staleMid='m-'+'e'.repeat(32),staleBundle=bundleFor('STALE HOST FINALIZATION REPLAY ACCEPTED'),staleChain=await makeChain(staleMid,'STALE HOST FINALIZATION EVIDENCE',staleBundle);
+   emit({kind:'mission_started',mission_id:staleMid,data:{}});emit(JSON.parse(staleChain.frames[0]));
+   const staleTranscript=localStorage.getItem(sk),staleHostTurns=JSON.parse(staleTranscript).turns.filter(turn=>turn.role==='assistant'&&turn.mission_id===staleHostMid);
+   hostRunResolve({status:'stale_host_return'});deferHost=false;await new Promise(r=>setTimeout(r,350));
+   check('stale host finalization preserves new CLI identity seq0 controls and exactly-once world settlement',document.querySelector('#mc-count').textContent==='1'&&document.querySelector('#mc-events').textContent.includes('STALE HOST FINALIZATION EVIDENCE')&&document.querySelector('#mc-run-state').textContent.includes('Working')&&document.querySelector('#mc-run').disabled&&!document.querySelector('#mc-stop').disabled&&noCoreAcceptance()&&localStorage.getItem(sk)===staleTranscript&&staleHostTurns.length===1&&staleHostTurns[0].status==='INCOMPLETE');
+   emit({kind:'mission_error',mission_id:staleMid,data:{}});
+   emit({kind:'mission_started',mission_id:staleMid,data:{}});for(const frame of staleChain.frames)emit(JSON.parse(frame));emit(completion(staleMid,staleChain.root,staleBundle,staleChain.result));await tick();await new Promise(r=>setTimeout(r,350));
+   let staleDownloadAttempts=0;const staleCreateObjectURL=URL.createObjectURL;URL.createObjectURL=blob=>{staleDownloadAttempts++;return staleCreateObjectURL.call(URL,blob)};try{document.querySelector('#mc-download').click()}finally{URL.createObjectURL=staleCreateObjectURL}
+   check('settled new CLI valid replay after stale host return cannot accept persist settle or download',localStorage.getItem(sk)===staleTranscript&&JSON.parse(localStorage.getItem(sk)).turns.filter(turn=>turn.role==='assistant'&&turn.mission_id===staleHostMid).length===1&&noCoreAcceptance()&&noWrapperAcceptance(staleMid,staleBundle.summary)&&staleDownloadAttempts===0&&!document.querySelector('#mc-run-state').textContent.includes('PASSED')&&!document.querySelector('#mc-new-chat').disabled&&!document.querySelector('#mc-clear-evidence').disabled&&!document.querySelector('#mc-delete-chat').disabled&&!document.querySelector('#mc-remember-evidence').disabled&&!document.querySelector('#mc-run').disabled&&document.querySelector('#mc-stop').disabled);
+   emit({kind:'mission_started',mission_id:staleMid,data:{}});emit(JSON.parse(await lateEvidence(staleMid,staleChain,true)));emit(completion(staleMid,staleChain.root,staleBundle,staleChain.result));await tick();
+   check('settled new CLI tampered replay after stale host return remains fenced without duplicate settlement',localStorage.getItem(sk)===staleTranscript&&JSON.parse(localStorage.getItem(sk)).turns.filter(turn=>turn.role==='assistant'&&turn.mission_id===staleHostMid).length===1&&noCoreAcceptance()&&noWrapperAcceptance(staleMid,staleBundle.summary)&&!document.querySelector('#mc-run-state').textContent.includes('PASSED')&&!document.querySelector('#mc-new-chat').disabled&&!document.querySelector('#mc-run').disabled&&document.querySelector('#mc-stop').disabled);
+
    deferHost=true;liveMid=await beginMission('Valid completion uses the same proof');const accepted=bundleFor('VERIFIED ACCEPTED BUILD'),acceptedChain=await makeChain(liveMid,'VERIFIED EVIDENCE',accepted);for(const frame of acceptedChain.frames)emit(JSON.parse(frame));
    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
    emit(completion(liveMid,acceptedChain.root,accepted,acceptedChain.result));
@@ -259,6 +273,6 @@ const root=path.resolve(__dirname,'..');
    check('destroy generation fences normal host incomplete rejection after teardown',cleanupRejections===0&&!cleanupUi.element.isConnected);
    return checks;
   });
-  assert.equal(result.length,88);console.log(JSON.stringify({passed:result.length,checks:result}));
+  assert.equal(result.length,91);console.log(JSON.stringify({passed:result.length,checks:result}));
  }finally{if(browser)await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
