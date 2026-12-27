@@ -33,7 +33,15 @@ const root=path.resolve(__dirname,'..');
    check('persist',storeEvidence(id,payload()));check('exact frame roundtrip',JSON.parse(localStorage.getItem(ek)).frames[0]===frame);
    localStorage.setItem('residual.chat.current.v2',id);localStorage.setItem(sk,JSON.stringify({version:2,id,turns:[],revision:0}));localStorage.setItem('residual.chat.index.v2',JSON.stringify([{id,title:'test'}]));
    let deferHost=false,hostRunResolve;
-   const mount=()=>mountMissionControl({ready:()=>true,focus(){},run(){if(deferHost)return new Promise(resolve=>{hostRunResolve=resolve})},mailbox(){}});
+   const mount=()=>{
+    const mounted=mountMissionControl({ready:()=>true,focus(){},run(){return new Promise(resolve=>{hostRunResolve=resolve})},mailbox(){}});
+    // Ordinary runs settle after core's terminal event. Explicit deferHost cases
+    // resolve earlier to exercise host/proof ordering without provider workloads.
+    const settle=()=>{if(!deferHost)hostRunResolve?.({status:'terminal'})};
+    document.querySelector('#mission-control').addEventListener('residual:mission-rejected',settle);
+    document.querySelector('#mission-control').addEventListener('residual:mission-verified',settle);
+    return mounted;
+   };
    let ui=mount();
    check('restoration renders retained content',document.querySelector('#mc-events').textContent.includes('PRIVATE_MARKER'));
    check('separate consent defaults off',!document.querySelector('#mc-remember-evidence').checked);
@@ -173,6 +181,20 @@ const root=path.resolve(__dirname,'..');
     check(`${tamper?'post-settlement late tampered':'post-settlement late valid'} rejection fences all core and world acceptance`,noCoreAcceptance()&&noWrapperAcceptance(liveMid,settledBundle.summary)&&failed());
    }
 
+   deferHost=true;liveMid=await beginMission('Normal host return must reject incomplete work');
+   let incompleteRejections=0;const onIncomplete=({detail})=>{if(detail.code==='host_run_incomplete'&&detail.event.mission_id===liveMid)incompleteRejections++};
+   document.querySelector('#mission-control').addEventListener('residual:mission-rejected',onIncomplete);
+   hostRunResolve({status:'returned_without_completion'});deferHost=false;await new Promise(r=>setTimeout(r,350));
+   const settledTranscript=localStorage.getItem(sk),settledTurns=JSON.parse(settledTranscript).turns.filter(turn=>turn.role==='assistant'&&turn.mission_id===liveMid);
+   check('normal host settlement emits one incomplete rejection and releases world controls',incompleteRejections===1&&settledTurns.length===1&&settledTurns[0].status==='INCOMPLETE'&&settledTurns[0].text.includes('without a verified completion')&&!document.querySelector('#mc-new-chat').disabled&&!document.querySelector('#mc-clear-evidence').disabled&&!document.querySelector('#mc-delete-chat').disabled&&!document.querySelector('#mc-remember-evidence').disabled&&!document.querySelector('#mc-run').disabled&&document.querySelector('#mc-stop').disabled&&document.querySelector('#mc-run-state').textContent.includes('rejected'));
+   check('engineer consumes normal host incomplete rejection',[...document.querySelectorAll('#mc-engineer-timeline strong')].at(-1)?.textContent==='Mission evidence rejected · host_run_incomplete');
+   check('normal host settlement accepts no result artifacts previews transcript lineage or evidence',noCoreAcceptance()&&noWrapperAcceptance(liveMid,'RETURNED WITHOUT COMPLETION ACCEPTED BUILD'));
+   const incompleteBundle=bundleFor('RETURNED WITHOUT COMPLETION ACCEPTED BUILD'),incompleteChain=await makeChain(liveMid,'POST INCOMPLETE LATE VALID EVIDENCE',incompleteBundle);for(const frame of incompleteChain.frames)emit(JSON.parse(frame));emit(completion(liveMid,incompleteChain.root,incompleteBundle,incompleteChain.result));await tick();
+   check('valid evidence and mission_finished after incomplete host settlement remain fenced',incompleteRejections===1&&localStorage.getItem(sk)===settledTranscript&&noCoreAcceptance()&&noWrapperAcceptance(liveMid,incompleteBundle.summary));
+   emit(JSON.parse(await lateEvidence(liveMid,incompleteChain,true)));await tick();
+   check('tampered evidence after incomplete host settlement cannot reopen or repersist the request',incompleteRejections===1&&localStorage.getItem(sk)===settledTranscript&&noCoreAcceptance()&&noWrapperAcceptance(liveMid,incompleteBundle.summary));
+   document.querySelector('#mission-control').removeEventListener('residual:mission-rejected',onIncomplete);
+
    deferHost=true;liveMid=await beginMission('Valid completion uses the same proof');const accepted=bundleFor('VERIFIED ACCEPTED BUILD'),acceptedChain=await makeChain(liveMid,'VERIFIED EVIDENCE',accepted);for(const frame of acceptedChain.frames)emit(JSON.parse(frame));
    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
    emit(completion(liveMid,acceptedChain.root,accepted,acceptedChain.result));
@@ -180,6 +202,7 @@ const root=path.resolve(__dirname,'..');
    check('valid completion gives wrappers no acceptance or persistence before proof',noWrapperAcceptance(liveMid,accepted.summary));
    hostRunResolve();deferHost=false;await tick();
    check('host request settlement does not release acceptance before proof',noCoreAcceptance()&&noWrapperAcceptance(liveMid,accepted.summary));
+   check('pending proof retains world conversation controls until verified settlement',document.querySelector('#mc-new-chat').disabled&&document.querySelector('#mc-clear-evidence').disabled&&document.querySelector('#mc-delete-chat').disabled&&document.querySelector('#mc-remember-evidence').disabled);
    finishDigest();subtle.digest=originalDigest;await tick();
    check('valid completion renders core result artifacts and inline preview only after proof',!document.querySelector('#mc-result').hidden&&!document.querySelector('#mc-artifacts').hidden&&!!document.querySelector('#mc-inline-preview'));
    check('engineer consumes core verified completion event',document.querySelector('#mc-chat').textContent.includes('Artifact bundle ready'));
@@ -199,8 +222,18 @@ const root=path.resolve(__dirname,'..');
    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
    emitCore(completion(fencedMid,fencedChain.root,fenced,fencedChain.result));coreUi.clearEvidence();finishDigest();subtle.digest=originalDigest;await tick();
    check('clear generation fences delayed proof from repainting accepted presentation',noCoreAcceptance()&&document.querySelector('#mc-events').textContent===''&&!document.querySelector('#mc-chat').textContent.includes(fenced.summary));
-   coreUi.destroy();return checks;
+   coreUi.destroy();
+   let resolveCleanupRun,cleanupRejections=0;
+   const cleanupUi=mountCore({ready:()=>true,focus(){},run(){return new Promise(resolve=>{resolveCleanupRun=resolve})},mailbox(){}});
+   cleanupUi.element.addEventListener('residual:mission-rejected',()=>{cleanupRejections++});
+   cleanupUi.element.querySelector('#mc-mode').value='audit';cleanupUi.element.querySelector('#mc-mode').dispatchEvent(new Event('change'));cleanupUi.element.querySelector('#mc-prompt').value='Clear before incomplete host settlement';cleanupUi.element.querySelector('#mc-form').requestSubmit();await tick();
+   cleanupUi.clearEvidence();resolveCleanupRun({status:'cleared'});await tick();
+   check('Clear generation fences normal host incomplete rejection and repaint',cleanupRejections===0&&cleanupUi.element.querySelector('#mc-events').textContent===''&&cleanupUi.element.querySelector('#mc-result').hidden);
+   cleanupUi.element.querySelector('#mc-prompt').value='Destroy before incomplete host settlement';cleanupUi.element.querySelector('#mc-form').requestSubmit();await tick();
+   cleanupUi.destroy();resolveCleanupRun({status:'destroyed'});await tick();
+   check('destroy generation fences normal host incomplete rejection after teardown',cleanupRejections===0&&!cleanupUi.element.isConnected);
+   return checks;
   });
-  assert.equal(result.length,73);console.log(JSON.stringify({passed:result.length,checks:result}));
+  assert.equal(result.length,81);console.log(JSON.stringify({passed:result.length,checks:result}));
  }finally{if(browser)await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
