@@ -45,8 +45,8 @@ class CoreRetentionTests(unittest.TestCase):
         data = {e["kind"]: e["data"] for e in harness.ledger.events}
         self.assertEqual(data["run_started"]["goal"], "Return a marker.")
         self.assertIn("packet", data["call_reserved"])
-        self.assertIn("Return the marker value.", canonical(data["call_reserved"]))
-        self.assertIn("MARKER_CONTENT", canonical(data["call_completed"]))
+        self.assertIn("Return the marker value.", canonical(data["call_reserved"]["packet"]))
+        self.assertIn("MARKER_CONTENT", data["call_completed"]["response_text"])
         self.assertEqual(data["obligation_accepted"]["value"], "MARKER_CONTENT")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trace.jsonl"
