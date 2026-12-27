@@ -264,6 +264,16 @@ def _isolated_git_env() -> dict[str, str]:
     return env
 
 
+def _resolve_source_remote(repo: Path, remote: str) -> str:
+    """Resolve local relative remotes once, relative to the source checkout."""
+    colon = remote.find(":")
+    slash = remote.find("/")
+    scp_like = colon > 0 and (slash < 0 or colon < slash)
+    if Path(remote).is_absolute() or urlparse(remote).scheme or scp_like:
+        return remote
+    return str((repo / remote).resolve())
+
+
 def _remote_target(remote: str, ref: str) -> str:
     if not shutil.which("git"):
         raise ContractError("git is required for update checks")
@@ -310,7 +320,7 @@ def update_status(*, version: str | None = None) -> dict:
 
     if repo:
         facts = _git_facts(repo)
-        remote = facts["origin"] or REPOSITORY
+        remote = _resolve_source_remote(repo, facts["origin"] or REPOSITORY)
         current = facts["source_head"]
     else:
         facts = {}
@@ -343,7 +353,7 @@ def perform_update(*, version: str | None = None) -> dict:
             raise ContractError("source worktree is not clean; update refused")
         if version is None and facts["source_branch"] != DEFAULT_BRANCH:
             raise ContractError("source checkout must be on main for automatic update")
-        remote = facts["origin"] or REPOSITORY
+        remote = _resolve_source_remote(repo, facts["origin"] or REPOSITORY)
         target = _remote_target(remote, ref)
         before = facts["source_head"]
         if before == target:

@@ -11,8 +11,9 @@ from unittest.mock import patch
 
 from residual.core import ContractError
 from residual.maintenance import (
-    Installation, _git_facts, _isolated_git_env, _remote_target, _repo_from_path, _run,
-    doctor_report, format_update, inspect_installation, perform_update, update_status,
+    Installation, _git_facts, _isolated_git_env, _remote_target, _repo_from_path,
+    _resolve_source_remote, _run, doctor_report, format_update, inspect_installation,
+    perform_update, update_status,
 )
 from residual.version import current_version
 
@@ -118,7 +119,7 @@ class MaintenanceTests(unittest.TestCase):
         flat = " ".join(" ".join(call) for call in calls)
         self.assertTrue(result["updated"])
         self.assertIn(f"merge --ff-only {target}", flat)
-        self.assertIn(f"fetch --quiet origin {target}", flat)
+        self.assertIn(f"fetch --quiet /repo/origin {target}", flat)
         self.assertNotIn("FETCH_HEAD", flat)
         self.assertNotIn("reset", flat)
         self.assertNotIn("stash", flat)
@@ -180,6 +181,105 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(_fixture_git(external, "show-ref"), external_refs)
             self.assertFalse((external_git / "FETCH_HEAD").exists())
             self.assertEqual(_fixture_git_snapshot(external), external_before)
+
+    def test_source_remote_resolution_preserves_urls_absolute_and_scp_syntax(self):
+        source = Path("/fixture/source")
+        preserved = (
+            "/already/absolute",
+            "file:///srv/git/remote.git",
+            "ssh://git@example.invalid/remote.git",
+            "https://example.invalid/remote.git",
+            "http://example.invalid/remote.git",
+            "git@example.invalid:org/remote.git",
+            "example.invalid:remote.git",
+        )
+        for remote in preserved:
+            with self.subTest(remote=remote):
+                self.assertEqual(_resolve_source_remote(source, remote), remote)
+        for remote in ("../remote", "./remote", "remote"):
+            with self.subTest(remote=remote):
+                self.assertEqual(
+                    _resolve_source_remote(source, remote),
+                    str((source / remote).resolve()),
+                )
+                self.assertTrue(Path(_resolve_source_remote(source, remote)).is_absolute())
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_source_update_resolves_relative_origin_without_tmp_decoy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            source = root / "source"
+            controlled_tmp = root / "controlled-tmp"
+            controlled_tmp.mkdir()
+            _fixture_init(remote)
+            before = _fixture_commit(remote, "tracked.txt", "old")
+            subprocess.run(
+                ["git", "clone", "--quiet", str(remote), str(source)],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            _fixture_git(source, "remote", "set-url", "origin", "../remote")
+            target = _fixture_commit(remote, "tracked.txt", "official")
+            install = Installation("source-checkout", str(source / "residual"), str(source), False)
+
+            with patch.dict("os.environ", {"TMPDIR": str(controlled_tmp)}, clear=False), \
+                 patch("residual.maintenance.tempfile.tempdir", None), \
+                 patch("residual.maintenance.inspect_installation", return_value=install):
+                status = update_status()
+                result = perform_update()
+
+            self.assertEqual(status["current_revision"], before)
+            self.assertEqual(status["target_revision"], target)
+            self.assertTrue(status["update_available"])
+            self.assertTrue(result["updated"])
+            self.assertEqual(result["from_revision"], before)
+            self.assertEqual(result["to_revision"], target)
+            self.assertEqual(_fixture_git(source, "rev-parse", "HEAD"), target)
+            self.assertEqual((source / "tracked.txt").read_text(), "official")
+            self.assertEqual(_fixture_git(source, "remote", "get-url", "origin"), "../remote")
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_source_update_relative_origin_ignores_stale_tmp_decoy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            source = root / "source"
+            controlled_tmp = root / "controlled-tmp"
+            controlled_tmp.mkdir()
+            _fixture_init(remote)
+            before = _fixture_commit(remote, "tracked.txt", "old")
+            subprocess.run(
+                ["git", "clone", "--quiet", str(remote), str(source)],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            _fixture_git(source, "remote", "set-url", "origin", "../remote")
+            mid = _fixture_commit(remote, "tracked.txt", "stale-mid")
+            subprocess.run(
+                ["git", "clone", "--quiet", str(remote), str(controlled_tmp / "remote")],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            target = _fixture_commit(remote, "tracked.txt", "official")
+            decoy = controlled_tmp / "remote"
+            decoy_before = _fixture_git_snapshot(decoy)
+            self.assertEqual(_fixture_git(decoy, "rev-parse", "HEAD"), mid)
+            self.assertFalse((decoy / ".git" / "FETCH_HEAD").exists())
+            install = Installation("source-checkout", str(source / "residual"), str(source), False)
+
+            with patch.dict("os.environ", {"TMPDIR": str(controlled_tmp)}, clear=False), \
+                 patch("residual.maintenance.tempfile.tempdir", None), \
+                 patch("residual.maintenance.inspect_installation", return_value=install):
+                result = perform_update()
+
+            self.assertEqual(_fixture_git_snapshot(decoy), decoy_before)
+            self.assertEqual(_fixture_git(decoy, "rev-parse", "HEAD"), mid)
+            self.assertFalse((decoy / ".git" / "FETCH_HEAD").exists())
+            self.assertTrue(result["updated"])
+            self.assertEqual(result["from_revision"], before)
+            self.assertEqual(result["to_revision"], target)
+            self.assertNotEqual(result["to_revision"], mid)
+            self.assertEqual(_fixture_git(source, "rev-parse", "HEAD"), target)
+            self.assertEqual((source / "tracked.txt").read_text(), "official")
+            self.assertEqual(_fixture_git(source, "remote", "get-url", "origin"), "../remote")
 
     def test_unresolved_source_installation_refuses_update_without_pip(self):
         for method in ("editable", "source-checkout"):
