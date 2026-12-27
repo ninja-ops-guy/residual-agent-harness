@@ -58,7 +58,7 @@ def _strings(value: Any, name: str, *, required: bool = False) -> tuple[str, ...
     ):
         raise WorkerContractError(f"{name} must be a sequence of nonempty strings")
     if len(set(value)) != len(value) or (required and not value):
-        raise WorkerContractError(f"empty or duplicate {name}")
+        raise WorkerContractError("empty or duplicate {name}")
     return tuple(value)
 
 
@@ -308,7 +308,9 @@ class AttemptGuard:
         self._state = "VIOLATED"
         event = self._event("ContractViolation", reason="contract_violation",
                             boundary=boundary, field=field, action=action)
-        auth = self._AUTH_VIOLATION_CODES.get((boundary, field))
+        # Diagnostic metadata must not bypass stop/audit on malformed labels.
+        auth = (self._AUTH_VIOLATION_CODES.get((boundary, field))
+                if type(boundary) is str and type(field) is str else None)
         if auth is not None:
             # IDN-002: the worker acted outside its issued authority.
             event["code"], event["fail_closed_state"] = auth
