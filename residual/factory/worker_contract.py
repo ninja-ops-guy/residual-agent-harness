@@ -401,7 +401,7 @@ class AttemptGuard:
         with self._lock:
             self._active()
             try:
-                _integer(resident_bytes, "memory_limit_mb")
+                _integer(resident_bytes, "resident_bytes")
             except WorkerContractError:
                 self._violate("resource", "memory_limit_mb", {"reason": "memory_usage_unavailable"})
             if resident_bytes > self.contract.memory_limit_mb * 1024 * 1024:
