@@ -18,17 +18,101 @@ export async function sha256Hex(text) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
+// Read exact JSON value bytes without re-serializing numbers. Python's canonical
+// encoder and JSON.stringify do not format every finite number identically.
+function jsonStringEnd(text, start) {
+  if (text[start] !== '"') throw new Error('JSON object key must be a string');
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === '"') return i + 1;
+  }
+  throw new Error('unterminated JSON string');
+}
+function jsonValueEnd(text, start) {
+  if (text[start] === '"') return jsonStringEnd(text, start);
+  if (text[start] !== '{' && text[start] !== '[') {
+    let i = start;
+    while (i < text.length && ![',', '}', ']'].includes(text[i])) i++;
+    return i;
+  }
+  const stack = [text[start]];
+  let i = start + 1;
+  while (i < text.length && stack.length) {
+    if (text[i] === '"') { i = jsonStringEnd(text, i); continue; }
+    if (text[i] === '{' || text[i] === '[') stack.push(text[i]);
+    else if (text[i] === '}' || text[i] === ']') {
+      const open = stack.pop();
+      if ((open === '{' && text[i] !== '}') || (open === '[' && text[i] !== ']')) throw new Error('mismatched JSON container');
+    }
+    i++;
+  }
+  if (stack.length) throw new Error('unterminated JSON container');
+  return i;
+}
+function exactObjectFields(text) {
+  if (typeof text !== 'string' || text[0] !== '{') throw new Error('expected exact JSON object bytes');
+  const fields = [], names = new Set();
+  let i = 1;
+  if (text[i] === '}') return {fields, end: i + 1};
+  while (i < text.length) {
+    const start = i, keyEnd = jsonStringEnd(text, i), key = JSON.parse(text.slice(start, keyEnd));
+    if (names.has(key)) throw new Error('duplicate JSON object key');
+    names.add(key); i = keyEnd;
+    if (text[i++] !== ':') throw new Error('non-canonical JSON object separator');
+    const valueStart = i, valueEnd = jsonValueEnd(text, i);
+    fields.push({key, start, end: valueEnd, valueStart, valueEnd}); i = valueEnd;
+    if (text[i] === '}') return {fields, end: i + 1};
+    if (text[i++] !== ',') throw new Error('non-canonical JSON object delimiter');
+  }
+  throw new Error('unterminated JSON object');
+}
+function exactField(object, key) {
+  const field = object.fields.find(item => item.key === key);
+  if (!field) throw new Error(`missing JSON field ${key}`);
+  return field;
+}
+export async function verifyMissionResultBinding(rawFrame, missionId, traceRoot, terminalResultSha256) {
+  try {
+    if (typeof rawFrame !== 'string' || !/^[0-9a-f]{64}$/.test(terminalResultSha256 || '')) {
+      return {ok: false, reason: 'terminal run_finished is missing a valid result_sha256'};
+    }
+    const event = JSON.parse(rawFrame);
+    if (!event || event.kind !== 'mission_finished' || event.mission_id !== missionId || !validMissionCompletion(event.data) || event.data.result.trace_root !== traceRoot) {
+      return {ok: false, reason: 'mission completion identity or trace binding changed'};
+    }
+    const outer = exactObjectFields(rawFrame), dataField = exactField(outer, 'data');
+    if (outer.end !== rawFrame.length) throw new Error('trailing completion bytes');
+    const dataBytes = rawFrame.slice(dataField.valueStart, dataField.valueEnd), data = exactObjectFields(dataBytes);
+    if (data.end !== dataBytes.length) throw new Error('trailing completion data bytes');
+    const resultField = exactField(data, 'result'), resultBytes = dataBytes.slice(resultField.valueStart, resultField.valueEnd), result = exactObjectFields(resultBytes);
+    if (result.end !== resultBytes.length) throw new Error('trailing result bytes');
+    const rootField = exactField(result, 'trace_root');
+    if (resultBytes.slice(rootField.valueStart, rootField.valueEnd) !== JSON.stringify(traceRoot)) throw new Error('non-canonical trace root bytes');
+    // verify_run removes trace_root from the canonical result object and hashes
+    // those exact remaining bytes. Preserve every other original value byte.
+    const bodyBytes = '{' + result.fields.filter(field => field !== rootField).map(field => resultBytes.slice(field.start, field.end)).join(',') + '}';
+    const resultSha256 = await sha256Hex(bodyBytes);
+    if (resultSha256 !== terminalResultSha256) return {ok: false, reason: 'mission result digest differs from terminal run_finished result_sha256'};
+    return {ok: true, event, resultBytes: bodyBytes, resultSha256};
+  } catch {
+    return {ok: false, reason: 'mission completion does not contain exact canonical result bytes'};
+  }
+}
 export async function verifyEvidenceChain(rawFrames, missionId, traceRoot, {allowUnrootedPrefix = false} = {}) {
+  if (!Array.isArray(rawFrames)) return { ok: false, reason: 'evidence projection is not a frame array' };
   if (!allowUnrootedPrefix && !/^[0-9a-f]{64}$/.test(traceRoot || '')) {
     return { ok: false, reason: 'complete projection is missing a valid lowercase trace_root' };
   }
   let head = '0'.repeat(64), count = 0;
+  const events = [];
   for (const raw of rawFrames) {
     const canon = evidenceEventCanonical(raw, missionId);
     if (canon === null) return { ok: false, reason: 'projection framing changed; local recompute unavailable' };
     let event;
     try { event = JSON.parse(canon); } catch { return { ok: false, reason: 'unparseable event bytes' }; }
     if (!event || typeof event !== 'object' || Array.isArray(event)) return { ok: false, reason: `event ${count} is not a ledger object` };
+    if (event.seq !== count) return { ok: false, reason: `event ${count} has noncontiguous sequence ${String(event.seq)}` };
+    if (count === 0 && event.kind !== 'run_started') return { ok: false, reason: 'evidence chain does not start with run_started seq 0' };
     if (!/^[0-9a-f]{64}$/.test(event.sha256 || '')) return { ok: false, reason: `event ${count} is missing its digest` };
     if (event.previous !== head) return { ok: false, reason: `chain link broken at event ${event.seq}` };
     // Ledger.add commits the canonical event before appending its top-level
@@ -49,11 +133,16 @@ export async function verifyEvidenceChain(rawFrames, missionId, traceRoot, {allo
       return { ok: false, reason: `event ${event.seq} has duplicate digest fields` };
     }
     if (await sha256Hex(committed) !== event.sha256) return { ok: false, reason: `digest mismatch at event ${event.seq}` };
-    head = event.sha256; count++;
+    events.push(event); head = event.sha256; count++;
   }
   if (!count) return { ok: false, reason: 'no evidence events' };
+  const terminal = events[events.length - 1];
+  if (!allowUnrootedPrefix && terminal.kind !== 'run_finished') return { ok: false, reason: 'complete projection is missing terminal run_finished' };
+  if (terminal.kind === 'run_finished' && !/^[0-9a-f]{64}$/.test(terminal.data?.result_sha256 || '')) {
+    return { ok: false, reason: 'terminal run_finished is missing a valid result_sha256' };
+  }
   if (!allowUnrootedPrefix && head !== traceRoot) return { ok: false, reason: 'chain head differs from the bound result trace_root' };
-  return { ok: true, count, head };
+  return { ok: true, count, head, events, frames: [...rawFrames], terminal, resultSha256: terminal.kind === 'run_finished' ? terminal.data.result_sha256 : null };
 }
 export function validMissionCompletion(data) {
   const traceRoot = data?.result?.trace_root;
@@ -185,6 +274,9 @@ export function mountMissionControl(host) {
   function renderArtifacts(bundle) { $('artifact-list').replaceChildren(); if (!bundle || !Array.isArray(bundle.files)) { $('artifacts').hidden = true; return; } $('artifacts').hidden = false; for (const file of bundle.files) { const row = document.createElement('div'), name = document.createElement('code'), button = document.createElement('button'); row.className='artifact'; name.textContent=file.path; button.type='button'; button.textContent='Download'; button.onclick=()=>downloadGenerated(file.path,file.content); row.append(name,button); $('artifact-list').append(row); } }
   function inlinePreview(bundle, targetBubble) { const shell = document.createElement('div'); shell.id = 'mc-inline-preview'; shell.className = 'preview-shell'; targetBubble.node.append(shell); renderPreview(shell, bundle, {frameId:'mc-inline-preview-frame'}); }
   function rejectCompletion(event, reason, code='evidence_verification_failed') {
+    // Rejection permanently fences the pending asynchronous proof. A late frame
+    // must not reject now and then let the stale continuation accept later.
+    evidenceGeneration++;
     state(`Mission completion rejected: ${reason}`);
     completed=true; verifyingCompletion=false; result=null; provider.end(); active=null;
     $('result').hidden=true; $('artifacts').hidden=true; $('preview').hidden=true; $('preview').replaceChildren();
@@ -197,7 +289,9 @@ export function mountMissionControl(host) {
   }
   function acceptCompletion(event, proof) {
     const data=event.data;
-    result={summary:data,events:[...events],projection_frames:[...rawFrames]}; completed=true; verifyingCompletion=false; provider.end(); active=null; $('result').hidden=false;
+    // Download and wrapper events receive only the parsed events and exact raw
+    // frames covered by this proof, never the still-mutable live projections.
+    result={summary:data,events:proof.events,projection_frames:[...proof.frames]}; completed=true; verifyingCompletion=false; provider.end(); active=null; $('result').hidden=false;
     const build=data.execution==='generated_artifacts', live=data.execution==='live_provider';
     if (build) {
       const bundle=data.result.values.build; $('verdict').textContent=`${data.status.toUpperCase()} · evidence integrity checked · CODE CORRECTNESS: UNKNOWN — generated files were not automatically certified`;
@@ -221,19 +315,29 @@ export function mountMissionControl(host) {
     $('events').prepend(note);
     element.dispatchEvent(new CustomEvent('residual:mission-verified',{detail:{event,proof}}));
   }
-  async function completeAfterProof(event) {
-    const generation=evidenceGeneration,mid=event.mission_id;
+  async function completeAfterProof(event, completionFrame) {
+    const generation=evidenceGeneration,mid=event.mission_id,frames=[...rawFrames],eventCount=events.length;
+    const unchanged=()=>rawFrames.length===frames.length&&events.length===eventCount&&frames.every((frame,index)=>rawFrames[index]===frame);
     verifyingCompletion=true;
-    state('Verifying the projected evidence chain before accepting this result…');
-    let proof;
-    try { proof=await verifyEvidenceChain([...rawFrames],mid,event.data.result.trace_root); }
+    state('Verifying the projected evidence chain and terminal result binding before accepting this result…');
+    let proof,binding;
+    try { proof=await verifyEvidenceChain(frames,mid,event.data.result.trace_root); }
     catch {
       if(generation===evidenceGeneration)rejectCompletion(event,'browser verifier exception','verifier_exception');
       return;
     }
     if(generation!==evidenceGeneration)return;
+    if(!unchanged()){rejectCompletion(event,'evidence changed while completion proof was pending','late_evidence');return}
     if(!proof?.ok){rejectCompletion(event,proof?.reason||'browser verifier returned no proof');return}
-    acceptCompletion(event,proof);
+    try { binding=await verifyMissionResultBinding(completionFrame,mid,event.data.result.trace_root,proof.resultSha256); }
+    catch {
+      if(generation===evidenceGeneration)rejectCompletion(event,'browser result-binding verifier exception','verifier_exception');
+      return;
+    }
+    if(generation!==evidenceGeneration)return;
+    if(!unchanged()){rejectCompletion(event,'evidence changed while completion proof was pending','late_evidence');return}
+    if(!binding?.ok){rejectCompletion(event,binding?.reason||'browser result-binding verifier returned no proof','invalid_result_binding');return}
+    acceptCompletion(binding.event,proof);
   }
   function consume(event, rawFrame) {
     if (!event || !validId(event.mission_id)) return;
@@ -241,7 +345,11 @@ export function mountMissionControl(host) {
     if (event.mission_id !== active) return;
     const data = event.data;
     if (event.kind === 'mission_started') state(`Running ${event.mission_id} in the Linux guest…`);
-    if (event.kind === 'evidence') { if (!data || data.seq !== events.length || events.length >= 300 || typeof data.kind !== 'string') { state('Evidence projection out of sequence. Inspect the retained guest trace.'); return; } events.push(data); rawFrames.push(typeof rawFrame === 'string' ? rawFrame : null); $('count').textContent=String(events.length); $('events').append(renderEvidenceEvent(data)); state(`Working · ${data.kind} · ${events.length} evidence events`); }
+    if (event.kind === 'evidence') {
+      if (verifyingCompletion) { rejectCompletion(event,'evidence arrived after mission_finished while completion proof was pending','late_evidence'); return; }
+      if (!data || data.seq !== events.length || events.length >= 300 || typeof data.kind !== 'string') { state('Evidence projection out of sequence. Inspect the retained guest trace.'); return; }
+      events.push(data); rawFrames.push(typeof rawFrame === 'string' ? rawFrame : null); $('count').textContent=String(events.length); $('events').append(renderEvidenceEvent(data)); state(`Working · ${data.kind} · ${events.length} evidence events`);
+    }
     if (event.kind === 'inference_requested' && data && validRequest(data.request_id)) { state('Waiting for the authorized provider response…'); const mid=active; provider.infer(mid,data).then(reply=>host.mailbox(`/${mid}-${data.request_id}.json`,JSON.stringify(reply))).catch(()=>state('Provider transport failed. The guest will fail closed or time out.')); }
     if (event.kind === 'mission_error') { evidenceGeneration++; verifyingCompletion=false; completed=true; setAssistant('Mission failed without a verified result. Open Activity or Terminal for the failure path.'); provider.end(); active=null; }
     if (event.kind === 'mission_finished') {
@@ -250,7 +358,7 @@ export function mountMissionControl(host) {
         rejectCompletion(event, 'Result projection is missing its trace binding. Inspect the guest.', 'invalid_trace_binding');
         return;
       }
-      completeAfterProof(event);
+      completeAfterProof(event,rawFrame);
     }
   }
   function onOutput(text) { carry+=text; const prefix='\x1b]777;RESIDUAL;'; while(true){ const start=carry.indexOf(prefix); if(start<0){carry=carry.slice(-prefix.length);break;} if(start)carry=carry.slice(start); const end=carry.indexOf('\x07',prefix.length); if(end<0)break; try{const bin=atob(carry.slice(prefix.length,end).replace(/-/g,'+').replace(/_/g,'/'));const decoded=new TextDecoder().decode(Uint8Array.from(bin,c=>c.charCodeAt(0)));consume(JSON.parse(decoded),decoded);}catch{state('Malformed guest projection ignored. Verify the trace in Terminal.');} carry=carry.slice(end+1);} if(carry.length>400000){carry='';state('Guest projection exceeded its byte limit.');} }

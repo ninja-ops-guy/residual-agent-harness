@@ -103,11 +103,13 @@ export function mountMissionControl(host){
   detach.onclick=()=>{if(busy)return;state.continueFrom=null;save(state);status();bubble(chat,'system','Next build starts a fresh artifact while this conversation remains visible.')};
   history.onchange=()=>{if(busy||!validCid(history.value))return;clearProjection();remember.checked=false;state=load(history.value);pending.clear();save(state);restore()};
   restore();
-  function persistEvidence(mid,status,traceRoot){
-    const frames=evidenceFrames.get(mid)||[];evidenceFrames.delete(mid);
+  function persistEvidence(mid,status,traceRoot,verifiedFrames){
+    const frames=verifiedFrames?[...verifiedFrames]:(evidenceFrames.get(mid)||[]);evidenceFrames.delete(mid);
     const truncated=truncatedMissions.delete(mid);
     if(!remember.checked||!frames.length)return;
-    const payload={mission_id:mid,status:status||null,trace_root:traceRoot||null,frames,truncated};
+    // storeEvidence may shorten an oversized payload; never let that mutate the
+    // immutable proof snapshots used by acceptance or evidence download.
+    const payload={mission_id:mid,status:status||null,trace_root:traceRoot||null,frames:[...frames],truncated};
     notice.textContent=storeEvidence(state.id,payload)?'Evidence saved on this browser until cleared or conversation eviction.':'Evidence was not saved (storage unavailable or projection too large). Guest traces remain authoritative.';
   }
   function capture(event,rawText){
@@ -125,7 +127,7 @@ export function mountMissionControl(host){
     pending.delete(event.mission_id);setBusy(false);fillHistory();
   });
   base.element.addEventListener('residual:mission-verified',({detail})=>{
-    const event=detail.event;if(!pending.has(event.mission_id))return;
+    const event=detail.event,proof=detail.proof;if(!pending.has(event.mission_id)||!proof?.ok||!Array.isArray(proof.frames))return;
     const data=event.data||{};
     const build=data.execution==='generated_artifacts',bundle=data.result?.values?.build,accepted=build&&data.status==='passed'&&data.result?.success===true&&bundle&&Array.isArray(bundle.files)&&bundle.files.length>0;
     let text;
@@ -133,7 +135,7 @@ export function mountMissionControl(host){
     else if(build)text=failureText(data);
     else text=data.result?.values?.answer?.text;
     if(!text&&data.result?.values?.inventory)text='Repository audit completed with deterministic source inventory.';
-    persistEvidence(event.mission_id,data.status,data.result?.trace_root);
+    persistEvidence(event.mission_id,data.status,data.result?.trace_root,proof.frames);
     if(!text)text=data.status?`Mission ${String(data.status).toLowerCase()}.`:'Mission completed.';
     append(state,{role:'assistant',text,mission_id:event.mission_id,status:data.status,mode:build?'build':'other'});
     if(accepted){const safe=safeBundle(bundle);if(safe){state.lastBuildMission=event.mission_id;state.continueFrom=event.mission_id;state.lastBundle=safe;state.revision=Number.isInteger(data.lineage?.revision)?data.lineage.revision:state.revision+1;save(state)}}

@@ -80,7 +80,7 @@ const duplicateRoot = JSON.parse(duplicateFrame).data.sha256;
 const duplicate = await verifier.verifyEvidenceChain([duplicateFrame], missionId, duplicateRoot);
 const nestedFrame = process.argv[5];
 const nestedRoot = JSON.parse(nestedFrame).data.sha256;
-const nested = await verifier.verifyEvidenceChain([nestedFrame], missionId, nestedRoot);
+const nested = await verifier.verifyEvidenceChain([nestedFrame], missionId, nestedRoot, {allowUnrootedPrefix: true});
 let nullEvent;
 try { nullEvent = await verifier.verifyEvidenceChain([process.argv[6]], missionId, null); }
 catch (error) { nullEvent = {thrown: String(error)}; }
