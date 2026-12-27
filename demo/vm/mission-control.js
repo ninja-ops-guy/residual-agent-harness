@@ -149,7 +149,7 @@ export function validMissionCompletion(data) {
   return !!(data?.verification?.result_bound && data.result &&
     /^[0-9a-f]{64}$/.test(traceRoot || '') && data.verification.root === traceRoot);
 }
-const EV_SHORT = value => (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) ? value.slice(0, 12) + '\u2026' : String(value);
+const EV_SHORT = value => (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) ? value.slice(0, 12) + '…' : String(value);
 function describeEvidence(event) {
   const d = event && event.data || {};
   switch (event.kind) {
@@ -160,11 +160,11 @@ function describeEvidence(event) {
     case 'call_completed': return { title: 'Model response received', body: `${Math.round(d.elapsed_ms || 0)} ms · finish=${d.finish_reason} · tokens ${d.usage?.input_tokens ?? '?'} in / ${d.usage?.output_tokens ?? '?'} out · response ${EV_SHORT(d.response_sha256)}` };
     case 'verification': return { title: d.status === 'pass' ? 'Verifier · PASS' : `Verifier · ${String(d.status || '').toUpperCase()}`, tone: d.status === 'pass' ? 'pass' : 'fail', body: `obligation ${d.obligation_id} · code ${d.code}` };
     case 'counterexample': return { title: 'Candidate rejected', tone: 'fail', body: `obligation ${d.obligation_id} · ${d.code}` };
-    case 'obligation_accepted': return { title: 'Obligation accepted', tone: 'pass', body: `${d.obligation_id} · source ${d.source} · value ${EV_SHORT(d.receipt?.value_sha256)}` };
+    case 'obligation_accepted': return { title: 'Obligation accepted', tone: 'pass', body: `obligation ${d.obligation_id} · source ${d.source} · value ${EV_SHORT(d.receipt?.value_sha256)}` };
     case 'station_receipt_issued': return { title: 'Receipt issued', body: `${d.obligation_id} · receipt ${EV_SHORT(d.receipt?.receipt_hash)}` };
     case 'provider_failed': return { title: 'Provider call failed', tone: 'fail', body: `role ${d.role} · ${d.code}` };
     case 'budget_blocked': return { title: 'Dispatch blocked by budget', tone: 'fail', body: `role ${d.role} · request ${d.request_bytes} bytes` };
-    case 'evidence_requested': return { title: 'Worker requested evidence', body: `${d.artifact_id} lines ${d.start_line}\u2013${d.end_line}` };
+    case 'evidence_requested': return { title: 'Worker requested evidence', body: `${d.artifact_id} lines ${d.start_line}–${d.end_line}` };
     case 'evidence_denied': return { title: 'Evidence request denied', tone: 'fail', body: `obligation ${d.obligation_id} · ${d.code}` };
     case 'run_finished': return { title: 'Run finished', tone: d.success ? 'pass' : 'fail', body: `success=${d.success} · result ${EV_SHORT(d.result_sha256)}` };
     default: return { title: String(event.kind || 'event'), body: '' };
@@ -182,7 +182,7 @@ function evSection(parent, label, text, verify) {
     try {
       const input = verify.kind === 'raw' ? text : JSON.stringify(text);
       const ok = await sha256Hex(input) === verify.expected;
-      button.textContent = ok ? '\u2713 matches the recorded hash' : '\u2717 MISMATCH \u2014 does not match the recorded hash';
+      button.textContent = ok ? '✓ matches the recorded hash' : '✗ MISMATCH — does not match the recorded hash';
       button.classList.add(ok ? 'mc-ev-pass' : 'mc-ev-fail');
     } catch { button.textContent = 'local recompute unavailable'; }
   };
@@ -192,14 +192,14 @@ export function renderEvidenceEvent(event) {
   const d = event && event.data || {};
   const info = describeEvidence(event);
   const det = document.createElement('details'), sum = document.createElement('summary');
-  sum.textContent = `${event.seq} · ${info.title}${info.body ? ' \u2014 ' + info.body : ''}`;
+  sum.textContent = `${event.seq} · ${info.title}${info.body ? ' — ' + info.body : ''}`;
   if (info.tone === 'pass') sum.classList.add('mc-ev-pass');
   if (info.tone === 'fail') sum.classList.add('mc-ev-fail');
   det.append(sum);
-  if (typeof d.goal === 'string') evSection(det, 'Mission goal bound at run start \u00b7 exact user prompt', d.goal);
+  if (typeof d.goal === 'string') evSection(det, 'Mission goal bound at run start · exact user prompt', d.goal);
   if (d.packet && typeof d.packet === 'object') {
     for (const ob of d.packet.obligations || []) evSection(det, `Exact instruction sent to the model · obligation ${ob.id}`, String(ob.instruction || ''));
-    for (const ex of d.packet.evidence || []) evSection(det, `Frozen evidence sent to the model · ${ex.artifact_id} lines ${ex.start_line}\u2013${ex.end_line}`, String(ex.text || ''), { kind: 'raw', expected: ex.excerpt_sha256 });
+    for (const ex of d.packet.evidence || []) evSection(det, `Frozen evidence sent to the model · ${ex.artifact_id} lines ${ex.start_line}–${ex.end_line}`, String(ex.text || ''), { kind: 'raw', expected: ex.excerpt_sha256 });
   }
   if (typeof d.response_text === 'string') evSection(det, 'Exact model response received by the Harness', d.response_text, { kind: 'canonical-string', expected: d.response_sha256 });
   if (event.kind === 'verification' && typeof d.message === 'string' && d.message) evSection(det, 'Verifier message', d.message);
@@ -283,7 +283,9 @@ export function mountMissionControl(host) {
     const note=document.createElement('p'); note.className='mc-ev-chain';
     note.textContent=code==='invalid_trace_binding'
       ? 'Browser rejected the mission completion: missing or invalid trace binding · inspect the retained guest trace.jsonl; verify-trace remains authoritative'
-      : `Browser could not re-verify the projected trace chain: ${reason} · no result or artifacts accepted · inspect the retained guest trace.jsonl; verify-trace remains authoritative`;
+      : code==='host_run_incomplete'
+        ? `Guest host.run settled without a verified completion: ${reason} · no result or artifacts accepted · inspect the retained guest trace.jsonl; verify-trace remains authoritative`
+        : `Browser could not re-verify the projected trace chain: ${reason} · no result or artifacts accepted · inspect the retained guest trace.jsonl; verify-trace remains authoritative`;
     $('events').prepend(note);
     element.dispatchEvent(new CustomEvent('residual:mission-rejected',{detail:{event,code,reason}}));
   }
@@ -364,9 +366,11 @@ export function mountMissionControl(host) {
   function onOutput(text) { carry+=text; const prefix='\x1b]777;RESIDUAL;'; while(true){ const start=carry.indexOf(prefix); if(start<0){carry=carry.slice(-prefix.length);break;} if(start)carry=carry.slice(start); const end=carry.indexOf('\x07',prefix.length); if(end<0)break; try{const bin=atob(carry.slice(prefix.length,end).replace(/-/g,'+').replace(/_/g,'/'));const decoded=new TextDecoder().decode(Uint8Array.from(bin,c=>c.charCodeAt(0)));consume(JSON.parse(decoded),decoded);}catch{state('Malformed guest projection ignored. Verify the trace in Terminal.');} carry=carry.slice(end+1);} if(carry.length>400000){carry='';state('Guest projection exceeded its byte limit.');} }
   function updateMode(){ const mode=$('mode').value,remote=mode==='build'||mode==='live',tokens=$('tokens'),current=Number(tokens.value); $('consent-label').hidden=!remote; $('files-label').textContent=mode==='build'?'Optional reference repository paths · at most 6 files':'Repository paths · one per line · at most 6 files'; if(mode==='build'){tokens.max='8192';if(!Number.isFinite(current)||current<256||current<=1536)tokens.value='8192';}else{tokens.max='1536';if(!Number.isFinite(current)||current<256||current>1536)tokens.value='1536';} if(mode!=='build'&&!$('files').value.trim())$('files').value='README.md\nresidual/cli.py'; }
   $('mode').onchange=updateMode; updateMode();
-  // Host settlement does not settle the asynchronous proof. Retain its identity
-  // until accept/reject so any post-finish evidence reaches the late-frame fence.
-  $('form').onsubmit=async event=>{ event.preventDefault(); if(active||running||!guestReady())return; const mode=$('mode').value,remote=mode==='build'||mode==='live'; if(remote&&(!$('consent').checked||!provider.ready)){ bubble('system','Connect a provider and authorize this mission before sending it. No prompt was sent.'); return; } const files=$('files').value.split('\n').map(s=>s.trim()).filter(Boolean); if(mode!=='build'&&files.length===0){bubble('system','This mode requires at least one repository source path.');return;} const req={id:'m-'+crypto.randomUUID().replaceAll('-',''),mode,prompt:$('prompt').value,files,required_text:$('required').value.split('\n').filter(Boolean),model:$('model').value,max_calls:Number($('budget').value),max_output_tokens:Number($('tokens').value),cloud_consent:remote&&$('consent').checked}; if(!bounded(req)){bubble('system','Mission input exceeds the byte budget.');return;} bubble('user',req.prompt); reset(req.id); running=true; currentAssistant=bubble('assistant','Submitting a real guest mission…'); try{if(remote)provider.begin(req.id,req.max_calls,req.model); const exit=await host.run(req); if(!completed)setAssistant(`Guest returned ${exit?.status??'unknown'} without a verified completion projection. Open Terminal.`);}catch{setAssistant('Guest submission failed. Check Activity, Terminal, and provider connection. No success claimed.');}finally{provider.end();if(!verifyingCompletion)active=null;running=false;} };
+  // Host settlement does not settle an asynchronous proof. Retain its identity
+  // until accept/reject so post-finish evidence reaches the late-frame fence.
+  // With no completion or pending proof, explicitly reject the settled request
+  // so wrappers release their pending work and late frames cannot gain authority.
+  $('form').onsubmit=async event=>{ event.preventDefault(); if(active||running||!guestReady())return; const mode=$('mode').value,remote=mode==='build'||mode==='live'; if(remote&&(!$('consent').checked||!provider.ready)){ bubble('system','Connect a provider and authorize this mission before sending it. No prompt was sent.'); return; } const files=$('files').value.split('\n').map(s=>s.trim()).filter(Boolean); if(mode!=='build'&&files.length===0){bubble('system','This mode requires at least one repository source path.');return;} const req={id:'m-'+crypto.randomUUID().replaceAll('-',''),mode,prompt:$('prompt').value,files,required_text:$('required').value.split('\n').filter(Boolean),model:$('model').value,max_calls:Number($('budget').value),max_output_tokens:Number($('tokens').value),cloud_consent:remote&&$('consent').checked}; if(!bounded(req)){bubble('system','Mission input exceeds the byte budget.');return;} bubble('user',req.prompt); reset(req.id); const generation=evidenceGeneration; running=true; currentAssistant=bubble('assistant','Submitting a real guest mission…'); try{if(remote)provider.begin(req.id,req.max_calls,req.model); const exit=await host.run(req); if(generation===evidenceGeneration&&!completed&&!verifyingCompletion)rejectCompletion({kind:'mission_incomplete',mission_id:req.id,data:{status:exit?.status??'unknown'}},`Guest returned ${exit?.status??'unknown'} without a verified completion projection. Open Terminal.`,'host_run_incomplete');}catch{setAssistant('Guest submission failed. Check Activity, Terminal, and provider connection. No success claimed.');}finally{provider.end();if(!verifyingCompletion)active=null;running=false;} };
   $('stop').onclick=async()=>{if(!active)return;const mid=active;provider.end();try{await host.mailbox(`/${mid}-cancel.json`,'{}');state('Stop requested. A provider request already sent may still incur charges.');}catch{state('Provider authorization revoked, but the guest stop signal could not be written.');}};
   $('download').onclick=()=>{if(!result)return;const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=`${result.summary.result.task_id}-evidence.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
   const timer=setInterval(()=>{provider.checkConnection();const health=runtimeHealth(),ready=health==='ready',poisoned=health==='poisoned';$('runtime').textContent=poisoned?'GUEST FAILED · RESTART REQUIRED':ready?'LINUX · READY':'GUEST STARTING';$('restart').hidden=!poisoned||typeof host.restart!=='function';$('restart').disabled=!poisoned||!!active||running;$('run').disabled=!ready||!!active||running;$('stop').disabled=!active;},300);
