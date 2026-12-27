@@ -111,15 +111,17 @@ class MaintenanceTests(unittest.TestCase):
 
         with patch("residual.maintenance.inspect_installation", return_value=install), \
              patch("residual.maintenance._git_facts", return_value=facts), \
+             patch("residual.maintenance._assert_no_source_url_rewrites"), \
              patch("residual.maintenance._remote_target", return_value=target), \
              patch("residual.maintenance._git", return_value=target), \
              patch("residual.maintenance._run", side_effect=record):
             result = perform_update()
 
         flat = " ".join(" ".join(call) for call in calls)
+        resolved_origin = str((Path(install.repo_path) / facts["origin"]).resolve())
         self.assertTrue(result["updated"])
         self.assertIn(f"merge --ff-only {target}", flat)
-        self.assertIn(f"fetch --quiet /repo/origin {target}", flat)
+        self.assertIn(f"fetch --quiet {resolved_origin} {target}", flat)
         self.assertNotIn("FETCH_HEAD", flat)
         self.assertNotIn("reset", flat)
         self.assertNotIn("stash", flat)
@@ -192,10 +194,17 @@ class MaintenanceTests(unittest.TestCase):
             "http://example.invalid/remote.git",
             "git@example.invalid:org/remote.git",
             "example.invalid:remote.git",
+            "C:/srv/git/remote.git",
+            r"C:\srv\git\remote.git",
+            r"\\server\share\remote.git",
         )
         for remote in preserved:
             with self.subTest(remote=remote):
                 self.assertEqual(_resolve_source_remote(source, remote), remote)
+        for remote in ("C:", "C:relative", "c:relative\\remote.git", "Z:..\\remote"):
+            with self.subTest(remote=remote):
+                with self.assertRaisesRegex(ContractError, "drive-relative.*unsupported"):
+                    _resolve_source_remote(source, remote)
         for remote in ("../remote", "./remote", "remote"):
             with self.subTest(remote=remote):
                 self.assertEqual(
@@ -281,6 +290,104 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual((source / "tracked.txt").read_text(), "official")
             self.assertEqual(_fixture_git(source, "remote", "get-url", "origin"), "../remote")
 
+    def _assert_source_local_rewrite_refused(self, included):
+        for operation_name in ("status", "update"):
+            with self.subTest(operation=operation_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                remote = root / "remote"
+                source = root / "source"
+                decoy = root / "decoy"
+                _fixture_init(remote)
+                before = _fixture_commit(remote, "tracked.txt", "old")
+                subprocess.run(
+                    ["git", "clone", "--quiet", str(remote), str(source)],
+                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                _fixture_git(source, "remote", "set-url", "origin", "../remote")
+                mid = _fixture_commit(remote, "tracked.txt", "stale-mid")
+                subprocess.run(
+                    ["git", "clone", "--quiet", str(remote), str(decoy)],
+                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                _fixture_commit(remote, "tracked.txt", "official")
+                rewritten = decoy.as_posix()
+                if included:
+                    include = source / ".git" / "included.config"
+                    include.write_text(f'[url "{rewritten}"]\n\tinsteadOf = ../remote\n')
+                    _fixture_git(source, "config", "--local", "include.path", str(include))
+                else:
+                    _fixture_git(source, "config", f"url.{rewritten}.insteadOf", "../remote")
+
+                # Establish that the source-local attack really rewrites the
+                # legacy remote get-url view before exercising either API.
+                self.assertEqual(_fixture_git(source, "remote", "get-url", "origin"), rewritten)
+                self.assertEqual(
+                    _fixture_git(source, "config", "--local", "--get", "remote.origin.url"),
+                    "../remote",
+                )
+                _fixture_git(source, "status", "--porcelain", "--untracked-files=all")
+                source_before = _fixture_git_snapshot(source)
+                decoy_before = _fixture_git_snapshot(decoy)
+                self.assertEqual(_fixture_git(decoy, "rev-parse", "HEAD"), mid)
+                self.assertFalse((decoy / ".git" / "FETCH_HEAD").exists())
+                install = Installation(
+                    "source-checkout", str(source / "residual"), str(source), False,
+                )
+                operation = update_status if operation_name == "status" else perform_update
+
+                with patch("residual.maintenance.inspect_installation", return_value=install), \
+                     patch(
+                         "residual.maintenance._remote_target",
+                         side_effect=AssertionError("target resolution must not be reached"),
+                     ) as resolve:
+                    with self.assertRaisesRegex(
+                        ContractError, "source-local Git URL rewrites are unsupported"
+                    ):
+                        operation()
+
+                resolve.assert_not_called()
+                self.assertEqual(_fixture_git_snapshot(source), source_before)
+                self.assertEqual(_fixture_git_snapshot(decoy), decoy_before)
+                self.assertEqual(_fixture_git(source, "rev-parse", "HEAD"), before)
+                self.assertEqual(_fixture_git(decoy, "rev-parse", "HEAD"), mid)
+                self.assertEqual((source / "tracked.txt").read_text(), "old")
+                self.assertEqual((decoy / "tracked.txt").read_text(), "stale-mid")
+                self.assertFalse((source / ".git" / "FETCH_HEAD").exists())
+                self.assertFalse((decoy / ".git" / "FETCH_HEAD").exists())
+                self.assertEqual(
+                    _fixture_git(source, "config", "--local", "--get", "remote.origin.url"),
+                    "../remote",
+                )
+                self.assertEqual(_fixture_git(source, "remote", "get-url", "origin"), rewritten)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_source_local_url_rewrite_refuses_status_and_update(self):
+        self._assert_source_local_rewrite_refused(included=False)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_included_source_local_url_rewrite_refuses_status_and_update(self):
+        self._assert_source_local_rewrite_refused(included=True)
+
+    def test_source_url_rewrite_query_errors_fail_closed(self):
+        install = Installation("source-checkout", "/repo/residual", "/repo", False)
+        facts = {
+            "source_head": "1" * 40,
+            "source_branch": "main",
+            "working_tree_clean": True,
+            "origin": "../remote",
+        }
+        query_error = subprocess.CompletedProcess(
+            ["git", "config"], returncode=2, stdout="", stderr="sensitive local path",
+        )
+        with patch("residual.maintenance.inspect_installation", return_value=install), \
+             patch("residual.maintenance._git_facts", return_value=facts), \
+             patch("residual.maintenance._run", return_value=query_error), \
+             patch("residual.maintenance._remote_target") as resolve:
+            with self.assertRaisesRegex(ContractError, "could not be verified") as caught:
+                update_status()
+        resolve.assert_not_called()
+        self.assertNotIn("sensitive", str(caught.exception))
+
     def test_unresolved_source_installation_refuses_update_without_pip(self):
         for method in ("editable", "source-checkout"):
             with self.subTest(method=method):
@@ -338,6 +445,7 @@ class MaintenanceTests(unittest.TestCase):
         }
         with patch("residual.maintenance.inspect_installation", return_value=install), \
              patch("residual.maintenance._git_facts", return_value=facts), \
+             patch("residual.maintenance._assert_no_source_url_rewrites"), \
              patch("residual.maintenance._remote_target", return_value="2" * 40):
             result = update_status()
         self.assertTrue(result["update_available"])
