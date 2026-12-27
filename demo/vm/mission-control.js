@@ -149,7 +149,7 @@ export function validMissionCompletion(data) {
   return !!(data?.verification?.result_bound && data.result &&
     /^[0-9a-f]{64}$/.test(traceRoot || '') && data.verification.root === traceRoot);
 }
-const EV_SHORT = value => (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) ? value.slice(0, 12) + '…' : String(value);
+const EV_SHORT = value => (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) ? value.slice(0, 12) + '\u2026' : String(value);
 function describeEvidence(event) {
   const d = event && event.data || {};
   switch (event.kind) {
@@ -164,7 +164,7 @@ function describeEvidence(event) {
     case 'station_receipt_issued': return { title: 'Receipt issued', body: `${d.obligation_id} · receipt ${EV_SHORT(d.receipt?.receipt_hash)}` };
     case 'provider_failed': return { title: 'Provider call failed', tone: 'fail', body: `role ${d.role} · ${d.code}` };
     case 'budget_blocked': return { title: 'Dispatch blocked by budget', tone: 'fail', body: `role ${d.role} · request ${d.request_bytes} bytes` };
-    case 'evidence_requested': return { title: 'Worker requested evidence', body: `${d.artifact_id} lines ${d.start_line}–${d.end_line}` };
+    case 'evidence_requested': return { title: 'Worker requested evidence', body: `${d.artifact_id} lines ${d.start_line}\u2013${d.end_line}` };
     case 'evidence_denied': return { title: 'Evidence request denied', tone: 'fail', body: `obligation ${d.obligation_id} · ${d.code}` };
     case 'run_finished': return { title: 'Run finished', tone: d.success ? 'pass' : 'fail', body: `success=${d.success} · result ${EV_SHORT(d.result_sha256)}` };
     default: return { title: String(event.kind || 'event'), body: '' };
@@ -182,7 +182,7 @@ function evSection(parent, label, text, verify) {
     try {
       const input = verify.kind === 'raw' ? text : JSON.stringify(text);
       const ok = await sha256Hex(input) === verify.expected;
-      button.textContent = ok ? '✓ matches the recorded hash' : '✗ MISMATCH — does not match the recorded hash';
+      button.textContent = ok ? '\u2713 matches the recorded hash' : '\u2717 MISMATCH \u2014 does not match the recorded hash';
       button.classList.add(ok ? 'mc-ev-pass' : 'mc-ev-fail');
     } catch { button.textContent = 'local recompute unavailable'; }
   };
@@ -192,14 +192,14 @@ export function renderEvidenceEvent(event) {
   const d = event && event.data || {};
   const info = describeEvidence(event);
   const det = document.createElement('details'), sum = document.createElement('summary');
-  sum.textContent = `${event.seq} · ${info.title}${info.body ? ' — ' + info.body : ''}`;
+  sum.textContent = `${event.seq} · ${info.title}${info.body ? ' \u2014 ' + info.body : ''}`;
   if (info.tone === 'pass') sum.classList.add('mc-ev-pass');
   if (info.tone === 'fail') sum.classList.add('mc-ev-fail');
   det.append(sum);
-  if (typeof d.goal === 'string') evSection(det, 'Mission goal bound at run start · exact user prompt', d.goal);
+  if (typeof d.goal === 'string') evSection(det, 'Mission goal bound at run start \u00b7 exact user prompt', d.goal);
   if (d.packet && typeof d.packet === 'object') {
     for (const ob of d.packet.obligations || []) evSection(det, `Exact instruction sent to the model · obligation ${ob.id}`, String(ob.instruction || ''));
-    for (const ex of d.packet.evidence || []) evSection(det, `Frozen evidence sent to the model · ${ex.artifact_id} lines ${ex.start_line}–${ex.end_line}`, String(ex.text || ''), { kind: 'raw', expected: ex.excerpt_sha256 });
+    for (const ex of d.packet.evidence || []) evSection(det, `Frozen evidence sent to the model · ${ex.artifact_id} lines ${ex.start_line}\u2013${ex.end_line}`, String(ex.text || ''), { kind: 'raw', expected: ex.excerpt_sha256 });
   }
   if (typeof d.response_text === 'string') evSection(det, 'Exact model response received by the Harness', d.response_text, { kind: 'canonical-string', expected: d.response_sha256 });
   if (event.kind === 'verification' && typeof d.message === 'string' && d.message) evSection(det, 'Verifier message', d.message);
@@ -311,7 +311,7 @@ export function mountMissionControl(host) {
       $('path').textContent=`Guest files: ${data.output}/result.json · trace.jsonl · ${live?'answer.md (only if accepted)':'sources.json'}`;
       $('run-state').textContent=`${data.status.toUpperCase()} · ${data.output}`;
     }
-    $('json').textContent=JSON.stringify({metrics:data.result.metrics,receipts:data.result.receipts,verification:data.verification,unresolved:data.result.unresolved,generated_files:data.generated_files||[]},null,2);
+    $('json').textContent=JSON.stringify({metrics:data.result.metrics,receipts:data.result.receipts,verification:data.result.verification,unresolved:data.result.unresolved,generated_files:data.generated_files||[]},null,2);
     const note=document.createElement('p'); note.className='mc-ev-chain';
     note.textContent=`Browser re-verified the projected trace chain: ${proof.count} events · head ${proof.head.slice(0,12)}… matches the bound result root ✓ · the guest trace.jsonl and verify-trace remain authoritative`;
     $('events').prepend(note);
