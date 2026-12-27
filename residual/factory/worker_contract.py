@@ -58,7 +58,7 @@ def _strings(value: Any, name: str, *, required: bool = False) -> tuple[str, ...
     ):
         raise WorkerContractError(f"{name} must be a sequence of nonempty strings")
     if len(set(value)) != len(value) or (required and not value):
-        raise WorkerContractError("empty or duplicate {name}")
+        raise WorkerContractError(f"empty or duplicate {name}")
     return tuple(value)
 
 
