@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import shutil
 import subprocess
@@ -150,7 +151,11 @@ def _git_facts(repo: Path) -> dict:
         facts["source_head"] = _git(repo, "rev-parse", "HEAD")
         facts["source_branch"] = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
         facts["working_tree_clean"] = not bool(_git(repo, "status", "--porcelain", "--untracked-files=all"))
-        facts["origin"] = _git(repo, "remote", "get-url", "origin")
+        # Read the configured value, not `remote get-url`, which applies
+        # source-local url.*.insteadOf rules before update target resolution.
+        facts["origin"] = _git(
+            repo, "config", "--local", "--includes", "--get", "remote.origin.url",
+        )
     except ContractError:
         pass
     return facts
@@ -264,12 +269,39 @@ def _isolated_git_env() -> dict[str, str]:
     return env
 
 
+def _assert_no_source_url_rewrites(repo: Path) -> None:
+    """Refuse source-local URL rewrites, including recursively included files."""
+    # A source-local rule can redirect both the disposable verification and the
+    # later source fetch to a different repository. This configuration is an
+    # explicitly unsupported boundary: detect it before either operation, and
+    # treat an unreadable/invalid direct or include.path configuration as unsafe.
+    result = _run([
+        "git", "-C", str(repo), "config", "--local", "--includes",
+        "--get-regexp", r"^url\..*\.insteadof$",
+    ], check=False, env=_isolated_git_env())
+    if result.returncode == 1 and not result.stdout:
+        return
+    if result.returncode == 0:
+        raise ContractError("source-local Git URL rewrites are unsupported; update refused")
+    raise ContractError(
+        "source-local Git URL rewrite configuration could not be verified; update refused"
+    )
+
+
 def _resolve_source_remote(repo: Path, remote: str) -> str:
     """Resolve local relative remotes once, relative to the source checkout."""
+    # Git treats C:relative as a local path on Windows, not as scp-like syntax.
+    # Its meaning depends on the process's per-drive cwd, so reject it on every
+    # platform rather than letting verification and fetch resolve it differently.
+    if (
+        len(remote) >= 2 and remote[0].isascii() and remote[0].isalpha()
+        and remote[1] == ":" and (len(remote) == 2 or remote[2] not in "\\/")
+    ):
+        raise ContractError("drive-relative source remotes are unsupported; use an absolute path")
     colon = remote.find(":")
     slash = remote.find("/")
     scp_like = colon > 0 and (slash < 0 or colon < slash)
-    if Path(remote).is_absolute() or urlparse(remote).scheme or scp_like:
+    if ntpath.isabs(remote) or Path(remote).is_absolute() or urlparse(remote).scheme or scp_like:
         return remote
     return str((repo / remote).resolve())
 
@@ -320,6 +352,7 @@ def update_status(*, version: str | None = None) -> dict:
 
     if repo:
         facts = _git_facts(repo)
+        _assert_no_source_url_rewrites(repo)
         remote = _resolve_source_remote(repo, facts["origin"] or REPOSITORY)
         current = facts["source_head"]
     else:
@@ -353,6 +386,7 @@ def perform_update(*, version: str | None = None) -> dict:
             raise ContractError("source worktree is not clean; update refused")
         if version is None and facts["source_branch"] != DEFAULT_BRANCH:
             raise ContractError("source checkout must be on main for automatic update")
+        _assert_no_source_url_rewrites(repo)
         remote = _resolve_source_remote(repo, facts["origin"] or REPOSITORY)
         target = _remote_target(remote, ref)
         before = facts["source_head"]
