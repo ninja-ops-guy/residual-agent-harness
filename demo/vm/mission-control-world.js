@@ -122,7 +122,9 @@ export function mountMissionControl(host){
     evidenceFrames.delete(event.mission_id);truncatedMissions.delete(event.mission_id);
     const text=detail.code==='invalid_trace_binding'
       ?'Mission completion rejected: missing or invalid trace binding.'
-      :`Mission completion rejected: projected evidence was not verified (${detail.reason}).`;
+      :detail.code==='host_run_incomplete'
+        ?'Mission ended without a verified completion projection. No result or artifacts were accepted.'
+        :`Mission completion rejected: projected evidence was not verified (${detail.reason}).`;
     append(state,{role:'assistant',text,mission_id:event.mission_id,status:'INCOMPLETE'});
     pending.delete(event.mission_id);setBusy(false);fillHistory();
   });
