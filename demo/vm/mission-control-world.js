@@ -48,7 +48,7 @@ function parseFrames(text,consume){const prefix='\x1b]777;RESIDUAL;';let cursor=
 function failureText(data){const values=Object.values(data?.result?.unresolved||{});const item=values.find(v=>v&&typeof v==='object')||{};const code=item.code||'no_verified_candidate';const map={provider_exception:'provider adapter exception',provider_error:'provider request failed',provider_request_failed:'provider request failed',provider_model_unavailable:'selected model unavailable',provider_authorization_failed:'provider authorization/allowance failed',provider_protocol_invalid:'provider response violated the worker protocol',provider_timeout:'provider request timed out',browser_response_invalid:'browser-to-guest provider response was invalid',provider_budget_exhausted:'provider call budget exhausted',invalid_protocol:'provider response violated the worker protocol'};return `Build blocked — no artifact was accepted. Cause: ${map[code]||code}. Open Activity for what happened/why and Evidence for the retained result.`}
 
 export function mountMissionControl(host){
-  try{document.title='RESIDUAL \u00b7 Mission Control';}catch{}
+  try{document.title='RESIDUAL · Mission Control';}catch{}
   const evidenceFrames=new Map(), truncatedMissions=new Set();
   let evidenceGeneration=0;
   let id;try{id=localStorage.getItem(CURRENT)}catch{}if(!validCid(id))id=cid();
@@ -72,7 +72,7 @@ export function mountMissionControl(host){
   remove.onclick=()=>{if(busy)return;if(!clearLocalConversation(state.id)){notice.textContent='Conversation deletion failed. Clear this site’s data in browser settings before sharing this profile.';return}clearProjection();remember.checked=false;state=fresh();restore();notice.textContent='Browser conversation and evidence deleted. Guest traces and other copies remain.'};
   function status(){clear.disabled=busy;remove.disabled=busy;remember.disabled=busy;session.textContent=`CHAT ${state.id.slice(-6)} · ${state.continueFrom?'REV '+state.revision:'FRESH'}`;create.disabled=busy;history.disabled=busy;detach.disabled=busy||!state.continueFrom}
   setBusy=value=>{busy=!!value;status()};
-  function fillHistory(){history.replaceChildren();for(const item of index()){const o=document.createElement('option');o.value=item.id;o.textContent=item.title||item.id.slice(-6);o.selected=item.id===state.id;history.append(o)}if(![...history.options].some(o=>o.value===state.id)){const o=document.createElement('option');o.value=state.id;o.textContent='Current chat';o.selected=true;history.prepend(o)}}
+  function fillHistory(){history.replaceChildren();for(const item of index()){const o=document.createElement('option');o.value=item.id;o.textContent=item.title||item.id;o.selected=item.id===state.id;history.append(o)}if(![...history.options].some(o=>o.value===state.id)){const o=document.createElement('option');o.value=state.id;o.textContent='Current chat';o.selected=true;history.prepend(o)}}
   function clearBackground(){const result=root.querySelector('#mc-result'),artifacts=root.querySelector('#mc-artifacts'),events=root.querySelector('#mc-events'),count=root.querySelector('#mc-count'),runState=root.querySelector('#mc-run-state'),preview=root.querySelector('#mc-preview'),previewStatus=root.querySelector('#mc-preview-status');if(result)result.hidden=true;if(artifacts)artifacts.hidden=true;if(events)events.replaceChildren();if(count)count.textContent='0';if(runState)runState.textContent='Browser-local conversation restored. Guest traces remain authoritative evidence.';if(preview){preview.hidden=true;preview.replaceChildren()}if(previewStatus)previewStatus.textContent='No live mission preview yet.'}
   function restoreEvidence(){
     const panel=root.querySelector('#mc-events'),count=root.querySelector('#mc-count');if(!panel)return;
@@ -83,18 +83,18 @@ export function mountMissionControl(host){
     let rendered=0;
     for(const frame of stored.frames){try{const event=JSON.parse(frame);if(event?.kind!=='evidence'||!event.data||typeof event.data!=='object'||Array.isArray(event.data)||event.mission_id!==stored.mission_id)continue;panel.append(renderEvidenceEvent(event.data));rendered++}catch{}}
     if(count)count.textContent=String(rendered);
-    const note=document.createElement('p');note.className='muted';note.textContent=`Restored browser-local evidence projection for mission ${stored.mission_id} \u00b7 ${rendered} renderable events \u00b7 the guest trace remains authoritative.`;panel.prepend(note);
+    const note=document.createElement('p');note.className='muted';note.textContent=`Restored browser-local evidence projection for mission ${stored.mission_id} · ${rendered} renderable events · the guest trace remains authoritative.`;panel.prepend(note);
     verifyEvidenceChain(stored.frames,stored.mission_id,truncated?null:stored.trace_root,{allowUnrootedPrefix:truncated}).then(proof=>{
       if(generation!==evidenceGeneration)return;
       const verdict=document.createElement('p');verdict.className='mc-ev-chain';
       verdict.textContent=proof.ok
-        ?`Restored chain re-verified in this browser: ${proof.count} events \u00b7 head ${proof.head.slice(0,12)}\u2026${truncated?' \u00b7 projection truncated for storage; guest trace.jsonl holds the complete chain':' \u00b7 matches the recorded result root \u2713'}`
-        :`Restored projection could not be re-verified (${proof.reason}) \u00b7 rely on the retained guest trace`;
+        ?`Restored chain re-verified in this browser: ${proof.count} events · head ${proof.head.slice(0,12)}…${truncated?' · projection truncated for storage; guest trace.jsonl holds the complete chain':' · matches the recorded result root ✓'}`
+        :`Restored projection could not be re-verified (${proof.reason}) · rely on the retained guest trace`;
       panel.append(verdict);
     }).catch(()=>{
       if(generation!==evidenceGeneration)return;
       const verdict=document.createElement('p');verdict.className='mc-ev-chain';
-      verdict.textContent='Restored projection could not be re-verified (browser verifier exception) \u00b7 rely on the retained guest trace';
+      verdict.textContent='Restored projection could not be re-verified (browser verifier exception) · rely on the retained guest trace';
       panel.append(verdict);
     });
   }
@@ -103,11 +103,13 @@ export function mountMissionControl(host){
   detach.onclick=()=>{if(busy)return;state.continueFrom=null;save(state);status();bubble(chat,'system','Next build starts a fresh artifact while this conversation remains visible.')};
   history.onchange=()=>{if(busy||!validCid(history.value))return;clearProjection();remember.checked=false;state=load(history.value);pending.clear();save(state);restore()};
   restore();
-  function persistEvidence(mid,status,traceRoot){
-    const frames=evidenceFrames.get(mid)||[];evidenceFrames.delete(mid);
+  function persistEvidence(mid,status,traceRoot,verifiedFrames){
+    const frames=verifiedFrames?[...verifiedFrames]:(evidenceFrames.get(mid)||[]);evidenceFrames.delete(mid);
     const truncated=truncatedMissions.delete(mid);
     if(!remember.checked||!frames.length)return;
-    const payload={mission_id:mid,status:status||null,trace_root:traceRoot||null,frames,truncated};
+    // storeEvidence may shorten an oversized payload; never let that mutate the
+    // immutable proof snapshots used by acceptance or evidence download.
+    const payload={mission_id:mid,status:status||null,trace_root:traceRoot||null,frames:[...frames],truncated};
     notice.textContent=storeEvidence(state.id,payload)?'Evidence saved on this browser until cleared or conversation eviction.':'Evidence was not saved (storage unavailable or projection too large). Guest traces remain authoritative.';
   }
   function capture(event,rawText){
@@ -125,7 +127,7 @@ export function mountMissionControl(host){
     pending.delete(event.mission_id);setBusy(false);fillHistory();
   });
   base.element.addEventListener('residual:mission-verified',({detail})=>{
-    const event=detail.event;if(!pending.has(event.mission_id))return;
+    const event=detail.event,proof=detail.proof;if(!pending.has(event.mission_id)||!proof?.ok||!Array.isArray(proof.frames))return;
     const data=event.data||{};
     const build=data.execution==='generated_artifacts',bundle=data.result?.values?.build,accepted=build&&data.status==='passed'&&data.result?.success===true&&bundle&&Array.isArray(bundle.files)&&bundle.files.length>0;
     let text;
@@ -133,7 +135,7 @@ export function mountMissionControl(host){
     else if(build)text=failureText(data);
     else text=data.result?.values?.answer?.text;
     if(!text&&data.result?.values?.inventory)text='Repository audit completed with deterministic source inventory.';
-    persistEvidence(event.mission_id,data.status,data.result?.trace_root);
+    persistEvidence(event.mission_id,data.status,data.result?.trace_root,proof.frames);
     if(!text)text=data.status?`Mission ${String(data.status).toLowerCase()}.`:'Mission completed.';
     append(state,{role:'assistant',text,mission_id:event.mission_id,status:data.status,mode:build?'build':'other'});
     if(accepted){const safe=safeBundle(bundle);if(safe){state.lastBuildMission=event.mission_id;state.continueFrom=event.mission_id;state.lastBundle=safe;state.revision=Number.isInteger(data.lineage?.revision)?data.lineage.revision:state.revision+1;save(state)}}
