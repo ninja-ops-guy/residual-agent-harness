@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -89,6 +91,18 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("reset", flat)
         self.assertNotIn("stash", flat)
 
+    def test_unresolved_source_installation_refuses_update_without_pip(self):
+        for method in ("editable", "source-checkout"):
+            with self.subTest(method=method):
+                install = Installation(method, "/site/residual", None, method == "editable")
+                with patch("residual.maintenance.inspect_installation", return_value=install), \
+                     patch("residual.maintenance._remote_target") as resolve, \
+                     patch("residual.maintenance._run") as run:
+                    with self.assertRaisesRegex(ContractError, "source repository.*resolved"):
+                        perform_update()
+                resolve.assert_not_called()
+                run.assert_not_called()
+
     def test_package_update_check_uses_installed_vcs_commit_identity(self):
         install = Installation("package", "/site/residual", None, False, "1" * 40)
         with patch("residual.maintenance.inspect_installation", return_value=install), \
@@ -174,8 +188,74 @@ class MaintenanceTests(unittest.TestCase):
             run.call_args_list[0].args[0],
             ["git", "ls-remote", "--exit-code", "origin", ref, ref + "^{}"],
         )
+        self.assertEqual(
+            run.call_args_list[1].args[0][:-1],
+            ["git", "init", "--quiet", "--object-format=sha1"],
+        )
         self.assertIn(commit, run.call_args_list[-2].args[0])
         self.assertEqual(run.call_args_list[-1].args[0][-2:], ["-t", commit])
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_remote_target_isolates_disposable_repo_from_git_environment(self):
+        def git(repo, *args):
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ).stdout.strip()
+
+        def commit_fixture(repo, name):
+            subprocess.run(
+                ["git", "init", "--quiet", "--object-format=sha1", "--initial-branch=main", str(repo)],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            git(repo, "config", "user.name", "RESIDUAL Test")
+            git(repo, "config", "user.email", "residual@example.invalid")
+            (repo / name).write_text(name)
+            git(repo, "add", name)
+            git(repo, "commit", "--quiet", "-m", "fixture")
+            return git(repo, "rev-parse", "HEAD")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            external = root / "external"
+            target = commit_fixture(remote, "target.txt")
+            external_head = commit_fixture(external, "sentinel.txt")
+            external_git = external / ".git"
+            before = {
+                str(path.relative_to(external_git)): path.read_bytes()
+                for path in external_git.rglob("*") if path.is_file()
+            }
+            before_refs = git(external, "show-ref")
+            environment = os.environ.copy()
+            environment.update({
+                "GIT_DIR": str(external_git),
+                "GIT_WORK_TREE": str(external),
+                "GIT_COMMON_DIR": str(external_git),
+                "GIT_INDEX_FILE": str(external_git / "index"),
+                "GIT_OBJECT_DIRECTORY": str(external_git / "objects"),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(external_git / "objects"),
+                "GIT_CONFIG_GLOBAL": str(external_git / "config"),
+                "GIT_CONFIG_SYSTEM": str(external_git / "config"),
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "core.worktree",
+                "GIT_CONFIG_VALUE_0": str(external),
+                "GIT_DEFAULT_HASH": "sha256",
+            })
+
+            with patch.dict("os.environ", environment, clear=True):
+                resolved = _remote_target(str(remote), "refs/heads/main")
+
+            self.assertEqual(resolved, target)
+            self.assertEqual(git(remote, "cat-file", "-t", resolved), "commit")
+            self.assertEqual(git(external, "rev-parse", "HEAD"), external_head)
+            self.assertEqual(git(external, "show-ref"), before_refs)
+            self.assertFalse((external_git / "FETCH_HEAD").exists())
+            after = {
+                str(path.relative_to(external_git)): path.read_bytes()
+                for path in external_git.rglob("*") if path.is_file()
+            }
+            self.assertEqual(after, before)
 
     def test_remote_target_rejects_contradictory_response_shapes(self):
         commit = "2" * 40
@@ -288,6 +368,19 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertFalse(install.editable)
                 self.assertIsNone(install.repo_path)
                 self.assertIsNone(install.vcs_commit)
+
+    def test_inspect_installation_handles_invalid_utf8_direct_url_metadata(self):
+        def invalid_utf8(self, path):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        distribution = type("Distribution", (), {"read_text": invalid_utf8})()
+        with patch("residual.maintenance.metadata.distribution", return_value=distribution), \
+             patch("residual.maintenance._repo_from_path", return_value=None):
+            install = inspect_installation()
+        self.assertEqual(install.method, "package")
+        self.assertFalse(install.editable)
+        self.assertIsNone(install.repo_path)
+        self.assertIsNone(install.vcs_commit)
 
     def test_repo_discovery_rejects_unrelated_or_malformed_project_ancestor(self):
         with tempfile.TemporaryDirectory() as tmp:

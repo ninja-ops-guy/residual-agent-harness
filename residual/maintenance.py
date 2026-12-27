@@ -33,7 +33,8 @@ class Installation:
 
 
 def _run(argv: list[str], *, cwd: Path | None = None, check: bool = True,
-         timeout: int = COMMAND_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
+         timeout: int = COMMAND_TIMEOUT_S,
+         env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             argv,
@@ -41,6 +42,7 @@ def _run(argv: list[str], *, cwd: Path | None = None, check: bool = True,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=env,
             check=check,
             timeout=timeout,
         )
@@ -81,7 +83,7 @@ def _direct_url() -> dict:
     try:
         dist = metadata.distribution(PACKAGE)
         raw = dist.read_text("direct_url.json")
-    except metadata.PackageNotFoundError:
+    except (metadata.PackageNotFoundError, UnicodeDecodeError):
         return {}
     if not raw:
         return {}
@@ -237,11 +239,24 @@ def _target_ref(version: str | None) -> tuple[str, str]:
     return DEFAULT_BRANCH, f"refs/heads/{DEFAULT_BRANCH}"
 
 
+def _isolated_git_env() -> dict[str, str]:
+    # Do not let repository, object, index, config, tracing, or command overrides
+    # redirect verification into an existing repository or disclose its output.
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    })
+    return env
+
+
 def _remote_target(remote: str, ref: str) -> str:
     if not shutil.which("git"):
         raise ContractError("git is required for update checks")
+    env = _isolated_git_env()
     peeled = ref + "^{}"
-    proc = _run(["git", "ls-remote", "--exit-code", remote, ref, peeled])
+    proc = _run(["git", "ls-remote", "--exit-code", remote, ref, peeled], env=env)
     rows = {}
     for line in proc.stdout.splitlines():
         if not line.strip():
@@ -260,9 +275,11 @@ def _remote_target(remote: str, ref: str) -> str:
     # may name a tree, blob, or tag. Fetch only the resolved object into a
     # disposable repository before trusting its actual type as an update target.
     with tempfile.TemporaryDirectory(prefix="residual-update-") as tmp:
-        _run(["git", "init", "--quiet", tmp])
-        _run(["git", "-C", tmp, "fetch", "--quiet", "--depth=1", "--no-tags", remote, target])
-        object_type = _run(["git", "-C", tmp, "cat-file", "-t", target]).stdout.strip()
+        _run(["git", "init", "--quiet", "--object-format=sha1", tmp], env=env)
+        _run([
+            "git", "-C", tmp, "fetch", "--quiet", "--depth=1", "--no-tags", remote, target,
+        ], env=env)
+        object_type = _run(["git", "-C", tmp, "cat-file", "-t", target], env=env).stdout.strip()
     if object_type != "commit":
         raise ContractError("requested update target was not a resolved commit")
     return target
@@ -297,8 +314,10 @@ def update_status(*, version: str | None = None) -> dict:
 
 def perform_update(*, version: str | None = None) -> dict:
     install = inspect_installation()
-    target_name, ref = _target_ref(version)
     repo = Path(install.repo_path) if install.repo_path else None
+    if install.method in {"editable", "source-checkout"} and repo is None:
+        raise ContractError("source repository could not be resolved; update refused")
+    target_name, ref = _target_ref(version)
 
     if repo:
         facts = _git_facts(repo)
