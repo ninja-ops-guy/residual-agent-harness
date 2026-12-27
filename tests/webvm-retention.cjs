@@ -68,6 +68,9 @@ const root=path.resolve(__dirname,'..');
    await restore(payload());
    check('valid complete restored chain matches recorded root',verdict().includes('Restored chain re-verified')&&verdict().includes('matches the recorded result root'));
    check('valid complete restored chain remains renderable',document.querySelector('#mc-count').textContent==='2'&&document.querySelector('#mc-events').textContent.includes('PRIVATE_MARKER'));
+   const arrayDigestFinished=await ledgerEvent(mid,1,'run_finished',{result_sha256:[chain.resultSha256],success:true},chain.event.sha256);
+   await restore({...payload(),frames:[frame,arrayDigestFinished.frame],trace_root:arrayDigestFinished.sha256});
+   check('complete restore rejects array-valued terminal result digest',failed()&&verdict().includes('valid result_sha256'));
    await restore({...payload(),trace_root:null});check('complete missing root reports failed verification',failed()&&verdict().includes('valid lowercase trace_root'));
    await restore({...payload(),trace_root:root.toUpperCase()});check('complete uppercase root reports failed verification',failed()&&verdict().includes('valid lowercase trace_root'));
    await restore({...payload(),trace_root:'0'.repeat(64)});check('complete mismatched root reports failed verification',failed()&&verdict().includes('chain head differs'));
@@ -90,10 +93,10 @@ const root=path.resolve(__dirname,'..');
    const emit=value=>{const decoded=JSON.stringify(value),encoded=btoa(decoded).replaceAll('+','-').replaceAll('/','_');ui.onOutput('\x1b]777;RESIDUAL;'+encoded+'\x07')};
    const bundleFor=summary=>({summary,files:[{path:'index.html',content:`<h1>${summary}</h1>`}]});
    const completion=(missionId,traceRoot,bundle,boundResult=null)=>({kind:'mission_finished',mission_id:missionId,data:{verification:{result_bound:true,root:traceRoot},result:boundResult||{success:true,trace_root:traceRoot,values:{build:bundle},unresolved:{}},execution:'generated_artifacts',status:'passed',output:`/runs/${missionId}`,source_paths:{}}});
-   const noCoreAcceptance=()=>document.querySelector('#mc-result').hidden&&document.querySelector('#mc-artifacts').hidden&&!document.querySelector('#mc-inline-preview');
+   const noCoreAcceptance=()=>document.querySelector('#mc-result').hidden&&document.querySelector('#mc-artifacts').hidden&&document.querySelector('#mc-preview').hidden&&!document.querySelector('#mc-inline-preview');
    const noWrapperAcceptance=(missionId,marker)=>{
     const saved=JSON.parse(localStorage.getItem(sk));
-    return !document.querySelector('#mc-chat').textContent.includes('Artifact bundle ready')&&!document.querySelector('#mc-chat').textContent.includes(marker)&&!saved.turns.some(turn=>turn.text.includes(marker))&&saved.continueFrom!==missionId&&saved.lastBuildMission!==missionId&&!localStorage.getItem(ek);
+    return !document.querySelector('#mc-chat').textContent.includes('Artifact bundle ready')&&!document.querySelector('#mc-chat').textContent.includes(marker)&&!saved.turns.some(turn=>turn.text.includes(marker))&&saved.continueFrom!==missionId&&saved.lastBuildMission!==missionId&&saved.lastBundle?.summary!==marker&&!localStorage.getItem(ek);
    };
    let liveMid=await beginMission('Audit the repository');
    const unbound=bundleFor('UNBOUND ACCEPTED BUILD');
@@ -156,6 +159,20 @@ const root=path.resolve(__dirname,'..');
     check(`${tamper?'late tampered':'late valid'} rejection fences stale asynchronous acceptance`,noCoreAcceptance()&&noWrapperAcceptance(liveMid,lateBundle.summary)&&failed());
    }
 
+   for(const tamper of [false,true]){
+    deferHost=true;liveMid=await beginMission(tamper?'Post-settlement late tampered evidence must reject':'Post-settlement late valid evidence must reject');
+    const settledBundle=bundleFor(tamper?'POST SETTLEMENT LATE TAMPERED ACCEPTED BUILD':'POST SETTLEMENT LATE VALID ACCEPTED BUILD'),settledChain=await makeChain(liveMid,'POST SETTLEMENT PROOF EVIDENCE',settledBundle),settledLateFrame=await lateEvidence(liveMid,settledChain,tamper);
+    for(const frame of settledChain.frames)emit(JSON.parse(frame));
+    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
+    emit(completion(liveMid,settledChain.root,settledBundle,settledChain.result));
+    hostRunResolve();deferHost=false;await tick();
+    check(`${tamper?'post-settlement late tampered':'post-settlement late valid'} host request settles while proof remains pending`,noCoreAcceptance()&&noWrapperAcceptance(liveMid,settledBundle.summary));
+    emit(JSON.parse(settledLateFrame));
+    check(`${tamper?'post-settlement late tampered':'post-settlement late valid'} frame rejects explicitly without joining the verified projection`,failed()&&verdict().includes('after mission_finished')&&document.querySelector('#mc-count').textContent==='2'&&!document.querySelector('#mc-events').textContent.includes(tamper?'LATE TAMPERED FRAME':'LATE VALID FRAME'));
+    finishDigest();subtle.digest=originalDigest;await tick();
+    check(`${tamper?'post-settlement late tampered':'post-settlement late valid'} rejection fences all core and world acceptance`,noCoreAcceptance()&&noWrapperAcceptance(liveMid,settledBundle.summary)&&failed());
+   }
+
    deferHost=true;liveMid=await beginMission('Valid completion uses the same proof');const accepted=bundleFor('VERIFIED ACCEPTED BUILD'),acceptedChain=await makeChain(liveMid,'VERIFIED EVIDENCE',accepted);for(const frame of acceptedChain.frames)emit(JSON.parse(frame));
    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
    emit(completion(liveMid,acceptedChain.root,accepted,acceptedChain.result));
@@ -184,6 +201,6 @@ const root=path.resolve(__dirname,'..');
    check('clear generation fences delayed proof from repainting accepted presentation',noCoreAcceptance()&&document.querySelector('#mc-events').textContent===''&&!document.querySelector('#mc-chat').textContent.includes(fenced.summary));
    coreUi.destroy();return checks;
   });
-  assert.equal(result.length,66);console.log(JSON.stringify({passed:result.length,checks:result}));
+  assert.equal(result.length,73);console.log(JSON.stringify({passed:result.length,checks:result}));
  }finally{if(browser)await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
