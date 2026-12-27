@@ -247,6 +247,7 @@ export function mountMissionControl(host) {
   document.body.append(element);
   const $ = id => element.querySelector('#mc-' + id);
   let active = null, result = null, events = [], rawFrames = [], carry = '', completed = false, verifyingCompletion = false, running = false, currentAssistant = null;
+  const settledMissionIds = new Set();
   const provider = new ProviderSession((status, message) => { $('provider-state').textContent = message; $('provider-guide-state').textContent = message; $('connect').textContent = status === 'connected' ? 'Provider connected ✓' : 'Connect Puter'; if(status === 'connected') $('provider-guide').hidden = true; });
   const panels = ['chat','activity','evidence','files'];
   function selectTab(name) {
@@ -267,7 +268,7 @@ export function mountMissionControl(host) {
   function bubble(kind, text) { const node = document.createElement('div'); node.className = `bubble ${kind}`; const meta = document.createElement('span'); meta.className = 'meta'; meta.textContent = kind === 'user' ? 'YOU' : kind === 'assistant' ? 'RESIDUAL' : 'SYSTEM'; const body = document.createElement('div'); body.textContent = text; node.append(meta, body); $('chat').append(node); $('chat').scrollTop = $('chat').scrollHeight; return {node, body}; }
   function setAssistant(text) { if (!currentAssistant) currentAssistant = bubble('assistant', text); else currentAssistant.body.textContent = text; $('chat').scrollTop = $('chat').scrollHeight; }
   let evidenceGeneration = 0;
-  function clearEvidence() { evidenceGeneration++; verifyingCompletion=false; result=null; events=[]; rawFrames=[]; carry=''; $('events').replaceChildren(); $('count').textContent='0'; $('result').hidden=true; $('artifact-list').replaceChildren(); $('preview').replaceChildren(); currentAssistant=null; for(const name of ['answer','citations','json','path','verdict'])$(name).textContent=''; }
+  function clearEvidence() { if(active)settledMissionIds.add(active);active=null;evidenceGeneration++; verifyingCompletion=false; result=null; events=[]; rawFrames=[]; carry=''; $('events').replaceChildren(); $('count').textContent='0'; $('result').hidden=true; $('artifact-list').replaceChildren(); $('preview').replaceChildren(); currentAssistant=null; for(const name of ['answer','citations','json','path','verdict'])$(name).textContent=''; }
   function reset(mid) { evidenceGeneration++; active = mid; result = null; events = []; rawFrames = []; completed = false; verifyingCompletion = false; currentAssistant = null; $('events').replaceChildren(); $('count').textContent = '0'; $('result').hidden = true; $('artifacts').hidden = true; $('artifact-list').replaceChildren(); $('citations-box').hidden = true; $('citations').textContent = ''; $('preview').hidden = true; $('preview').replaceChildren(); $('preview-status').textContent = 'No preview yet.'; }
   function state(text) { $('run-state').textContent = text; if (active && !completed) setAssistant(text); }
   function downloadGenerated(path, content) { const url = URL.createObjectURL(new Blob([content], {type:'text/plain;charset=utf-8'})); const a = document.createElement('a'); a.href = url; a.download = path.split('/').pop() || 'artifact.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
@@ -276,6 +277,7 @@ export function mountMissionControl(host) {
   function rejectCompletion(event, reason, code='evidence_verification_failed') {
     // Rejection permanently fences the pending asynchronous proof. A late frame
     // must not reject now and then let the stale continuation accept later.
+    settledMissionIds.add(event.mission_id);
     evidenceGeneration++;
     state(`Mission completion rejected: ${reason}`);
     completed=true; verifyingCompletion=false; result=null; provider.end(); active=null;
@@ -290,6 +292,7 @@ export function mountMissionControl(host) {
     element.dispatchEvent(new CustomEvent('residual:mission-rejected',{detail:{event,code,reason}}));
   }
   function acceptCompletion(event, proof) {
+    settledMissionIds.add(event.mission_id);
     const data=event.data;
     // Download and wrapper events receive only the parsed events and exact raw
     // frames covered by this proof, never the still-mutable live projections.
@@ -342,7 +345,7 @@ export function mountMissionControl(host) {
     acceptCompletion(binding.event,proof);
   }
   function consume(event, rawFrame) {
-    if (!event || !validId(event.mission_id)) return;
+    if (!event || !validId(event.mission_id) || settledMissionIds.has(event.mission_id)) return;
     if (event.kind === 'mission_started' && !active) { reset(event.mission_id); bubble('system', `CLI mission ${event.mission_id} projected into Mission Control.`); }
     if (event.mission_id !== active) return;
     const data = event.data;
@@ -353,7 +356,7 @@ export function mountMissionControl(host) {
       events.push(data); rawFrames.push(typeof rawFrame === 'string' ? rawFrame : null); $('count').textContent=String(events.length); $('events').append(renderEvidenceEvent(data)); state(`Working · ${data.kind} · ${events.length} evidence events`);
     }
     if (event.kind === 'inference_requested' && data && validRequest(data.request_id)) { state('Waiting for the authorized provider response…'); const mid=active; provider.infer(mid,data).then(reply=>host.mailbox(`/${mid}-${data.request_id}.json`,JSON.stringify(reply))).catch(()=>state('Provider transport failed. The guest will fail closed or time out.')); }
-    if (event.kind === 'mission_error') { evidenceGeneration++; verifyingCompletion=false; completed=true; setAssistant('Mission failed without a verified result. Open Activity or Terminal for the failure path.'); provider.end(); active=null; }
+    if (event.kind === 'mission_error') { settledMissionIds.add(event.mission_id); evidenceGeneration++; verifyingCompletion=false; completed=true; setAssistant('Mission failed without a verified result. Open Activity or Terminal for the failure path.'); provider.end(); active=null; }
     if (event.kind === 'mission_finished') {
       if (completed || verifyingCompletion) return;
       if (!validMissionCompletion(data)) {
@@ -370,9 +373,9 @@ export function mountMissionControl(host) {
   // until accept/reject so post-finish evidence reaches the late-frame fence.
   // With no completion or pending proof, explicitly reject the settled request
   // so wrappers release their pending work and late frames cannot gain authority.
-  $('form').onsubmit=async event=>{ event.preventDefault(); if(active||running||!guestReady())return; const mode=$('mode').value,remote=mode==='build'||mode==='live'; if(remote&&(!$('consent').checked||!provider.ready)){ bubble('system','Connect a provider and authorize this mission before sending it. No prompt was sent.'); return; } const files=$('files').value.split('\n').map(s=>s.trim()).filter(Boolean); if(mode!=='build'&&files.length===0){bubble('system','This mode requires at least one repository source path.');return;} const req={id:'m-'+crypto.randomUUID().replaceAll('-',''),mode,prompt:$('prompt').value,files,required_text:$('required').value.split('\n').filter(Boolean),model:$('model').value,max_calls:Number($('budget').value),max_output_tokens:Number($('tokens').value),cloud_consent:remote&&$('consent').checked}; if(!bounded(req)){bubble('system','Mission input exceeds the byte budget.');return;} bubble('user',req.prompt); reset(req.id); const generation=evidenceGeneration; running=true; currentAssistant=bubble('assistant','Submitting a real guest mission…'); try{if(remote)provider.begin(req.id,req.max_calls,req.model); const exit=await host.run(req); if(generation===evidenceGeneration&&!completed&&!verifyingCompletion)rejectCompletion({kind:'mission_incomplete',mission_id:req.id,data:{status:exit?.status??'unknown'}},`Guest returned ${exit?.status??'unknown'} without a verified completion projection. Open Terminal.`,'host_run_incomplete');}catch{setAssistant('Guest submission failed. Check Activity, Terminal, and provider connection. No success claimed.');}finally{provider.end();if(!verifyingCompletion)active=null;running=false;} };
+  $('form').onsubmit=async event=>{ event.preventDefault(); if(active||running||!guestReady())return; const mode=$('mode').value,remote=mode==='build'||mode==='live'; if(remote&&(!$('consent').checked||!provider.ready)){ bubble('system','Connect a provider and authorize this mission before sending it. No prompt was sent.'); return; } const files=$('files').value.split('\n').map(s=>s.trim()).filter(Boolean); if(mode!=='build'&&files.length===0){bubble('system','This mode requires at least one repository source path.');return;} const req={id:'m-'+crypto.randomUUID().replaceAll('-',''),mode,prompt:$('prompt').value,files,required_text:$('required').value.split('\n').filter(Boolean),model:$('model').value,max_calls:Number($('budget').value),max_output_tokens:Number($('tokens').value),cloud_consent:remote&&$('consent').checked}; if(!bounded(req)){bubble('system','Mission input exceeds the byte budget.');return;} bubble('user',req.prompt); reset(req.id); const generation=evidenceGeneration; running=true; currentAssistant=bubble('assistant','Submitting a real guest mission…'); try{if(remote)provider.begin(req.id,req.max_calls,req.model); const exit=await host.run(req); if(generation===evidenceGeneration&&!completed&&!verifyingCompletion)rejectCompletion({kind:'mission_incomplete',mission_id:req.id,data:{status:exit?.status??'unknown'}},`Guest returned ${exit?.status??'unknown'} without a verified completion projection. Open Terminal.`,'host_run_incomplete');}catch{setAssistant('Guest submission failed. Check Activity, Terminal, and provider connection. No success claimed.');}finally{provider.end();if(!verifyingCompletion){settledMissionIds.add(req.id);active=null;}running=false;} };
   $('stop').onclick=async()=>{if(!active)return;const mid=active;provider.end();try{await host.mailbox(`/${mid}-cancel.json`,'{}');state('Stop requested. A provider request already sent may still incur charges.');}catch{state('Provider authorization revoked, but the guest stop signal could not be written.');}};
   $('download').onclick=()=>{if(!result)return;const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=`${result.summary.result.task_id}-evidence.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
   const timer=setInterval(()=>{provider.checkConnection();const health=runtimeHealth(),ready=health==='ready',poisoned=health==='poisoned';$('runtime').textContent=poisoned?'GUEST FAILED · RESTART REQUIRED':ready?'LINUX · READY':'GUEST STARTING';$('restart').hidden=!poisoned||typeof host.restart!=='function';$('restart').disabled=!poisoned||!!active||running;$('run').disabled=!ready||!!active||running;$('stop').disabled=!active;},300);
-  return {element,onOutput,connectProvider,clearEvidence,destroy(){evidenceGeneration++;verifyingCompletion=false;clearInterval(timer);provider.close();element.remove();}};
+  return {element,onOutput,connectProvider,clearEvidence,destroy(){if(active)settledMissionIds.add(active);active=null;evidenceGeneration++;verifyingCompletion=false;clearInterval(timer);provider.close();element.remove();}};
 }
