@@ -9,7 +9,7 @@ from unittest.mock import patch
 from residual.core import ContractError
 from residual.maintenance import (
     Installation, _remote_target, _repo_from_path, _run,
-    doctor_report, format_update, perform_update, update_status,
+    doctor_report, format_update, inspect_installation, perform_update, update_status,
 )
 from residual.version import current_version
 
@@ -155,29 +155,85 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, "does not match"):
                 perform_update()
 
-    def test_remote_target_uses_peeled_commit_and_rejects_ambiguity(self):
+    def test_remote_target_uses_verified_peeled_commit(self):
         tag_object = "1" * 40
         commit = "2" * 40
-        result = type("Result", (), {
-            "stdout": f"{tag_object}\trefs/tags/v0.5.0\n{commit}\trefs/tags/v0.5.0^{{}}\n"
-        })()
+        ref = "refs/tags/v0.5.0"
+        responses = iter([
+            type("Result", (), {
+                "stdout": f"{tag_object}\t{ref}\n{commit}\t{ref}^{{}}\n"
+            })(),
+            type("Result", (), {"stdout": ""})(),
+            type("Result", (), {"stdout": ""})(),
+            type("Result", (), {"stdout": "commit\n"})(),
+        ])
         with patch("residual.maintenance.shutil.which", return_value="/usr/bin/git"), \
-             patch("residual.maintenance._run", return_value=result):
-            self.assertEqual(_remote_target("origin", "refs/tags/v0.5.0"), commit)
-        duplicate = type("Result", (), {
-            "stdout": f"{commit}\trefs/heads/main\n{tag_object}\trefs/heads/main\n"
-        })()
-        with patch("residual.maintenance.shutil.which", return_value="/usr/bin/git"), \
-             patch("residual.maintenance._run", return_value=duplicate):
-            with self.assertRaisesRegex(ContractError, "ambiguous"):
-                _remote_target("origin", "refs/heads/main")
+             patch("residual.maintenance._run", side_effect=lambda *args, **kwargs: next(responses)) as run:
+            self.assertEqual(_remote_target("origin", ref), commit)
+        self.assertEqual(
+            run.call_args_list[0].args[0],
+            ["git", "ls-remote", "--exit-code", "origin", ref, ref + "^{}"],
+        )
+        self.assertIn(commit, run.call_args_list[-2].args[0])
+        self.assertEqual(run.call_args_list[-1].args[0][-2:], ["-t", commit])
+
+    def test_remote_target_rejects_contradictory_response_shapes(self):
+        commit = "2" * 40
+        cases = {
+            "duplicate branch": (
+                "refs/heads/main",
+                f"{commit}\trefs/heads/main\n{'1' * 40}\trefs/heads/main\n",
+            ),
+            "branch with peeled row": (
+                "refs/heads/main",
+                f"{commit}\trefs/heads/main\n{commit}\trefs/heads/main^{{}}\n",
+            ),
+            "peeled-only branch": (
+                "refs/heads/main",
+                f"{commit}\trefs/heads/main^{{}}\n",
+            ),
+            "peeled-only tag": (
+                "refs/tags/v0.5.0",
+                f"{commit}\trefs/tags/v0.5.0^{{}}\n",
+            ),
+        }
+        for name, (ref, stdout) in cases.items():
+            with self.subTest(name=name):
+                result = type("Result", (), {"stdout": stdout})()
+                with patch("residual.maintenance.shutil.which", return_value="/usr/bin/git"), \
+                     patch("residual.maintenance._run", return_value=result) as run:
+                    with self.assertRaisesRegex(ContractError, "ambiguous"):
+                        _remote_target("origin", ref)
+                run.assert_called_once()
 
     def test_remote_target_rejects_non_commit_identity(self):
         result = type("Result", (), {"stdout": "main-is-not-a-commit\trefs/heads/main\n"})()
         with patch("residual.maintenance.shutil.which", return_value="/usr/bin/git"), \
-             patch("residual.maintenance._run", return_value=result):
+             patch("residual.maintenance._run", return_value=result) as run:
             with self.assertRaisesRegex(ContractError, "resolved commit"):
                 _remote_target("origin", "refs/heads/main")
+        run.assert_called_once()
+
+    def test_remote_target_rejects_tag_to_tree_or_blob(self):
+        tag_object = "1" * 40
+        target = "2" * 40
+        for object_type in ("tree", "blob"):
+            for annotated in (False, True):
+                with self.subTest(object_type=object_type, annotated=annotated):
+                    ref = "refs/tags/v0.5.0"
+                    stdout = f"{target}\t{ref}\n"
+                    if annotated:
+                        stdout = f"{tag_object}\t{ref}\n{target}\t{ref}^{{}}\n"
+                    responses = iter([
+                        type("Result", (), {"stdout": stdout})(),
+                        type("Result", (), {"stdout": ""})(),
+                        type("Result", (), {"stdout": ""})(),
+                        type("Result", (), {"stdout": f"{object_type}\n"})(),
+                    ])
+                    with patch("residual.maintenance.shutil.which", return_value="/usr/bin/git"), \
+                         patch("residual.maintenance._run", side_effect=lambda *args, **kwargs: next(responses)):
+                        with self.assertRaisesRegex(ContractError, "resolved commit"):
+                            _remote_target("origin", ref)
 
     def test_maintenance_commands_are_bounded_and_sanitize_failures(self):
         with patch("residual.maintenance.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 120)) as run:
@@ -211,17 +267,43 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(report["update_readiness"], "BLOCKED")
         self.assertIn("installed_commit_unknown", report["update_blockers"])
 
-    def test_repo_discovery_rejects_unrelated_project_ancestor(self):
+    def test_inspect_installation_handles_malformed_direct_url_metadata(self):
+        cases = {
+            "absent": None,
+            "missing keys": "{}",
+            "malformed JSON": "{",
+            "non-object JSON": "[]",
+            "wrong nested JSON types": '{"dir_info":"yes","url":42,"vcs_info":[]}',
+            "wrong editable type": '{"dir_info":{"editable":"true"}}',
+        }
+        for name, raw in cases.items():
+            with self.subTest(name=name):
+                distribution = type("Distribution", (), {
+                    "read_text": lambda self, path: raw,
+                })()
+                with patch("residual.maintenance.metadata.distribution", return_value=distribution), \
+                     patch("residual.maintenance._repo_from_path", return_value=None):
+                    install = inspect_installation()
+                self.assertEqual(install.method, "package")
+                self.assertFalse(install.editable)
+                self.assertIsNone(install.repo_path)
+                self.assertIsNone(install.vcs_commit)
+
+    def test_repo_discovery_rejects_unrelated_or_malformed_project_ancestor(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             nested = root / "packages" / "residual"
             nested.mkdir(parents=True)
             (root / ".git").mkdir()
-            (root / "pyproject.toml").write_text('[project]\nname="unrelated-project"\n')
-            self.assertIsNone(_repo_from_path(nested))
-            (root / "pyproject.toml").write_text('[project]\nname="residual-agent-harness"\n')
             (root / "residual").mkdir()
             (root / "residual" / "__init__.py").write_text("")
+            (root / "pyproject.toml").write_text('[project]\nname="unrelated-project"\n')
+            self.assertIsNone(_repo_from_path(nested))
+            (root / "pyproject.toml").write_text('project="unrelated-project"\n')
+            self.assertIsNone(_repo_from_path(nested))
+            (root / "pyproject.toml").write_bytes(b'[project]\nname="\xff"\n')
+            self.assertIsNone(_repo_from_path(nested))
+            (root / "pyproject.toml").write_text('[project]\nname="residual-agent-harness"\n')
             self.assertEqual(_repo_from_path(nested), root)
 
 

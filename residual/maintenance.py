@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from importlib import metadata
@@ -61,8 +62,8 @@ def _is_residual_repo(candidate: Path) -> bool:
             return False
         with (candidate / "pyproject.toml").open("rb") as stream:
             project = tomllib.load(stream).get("project", {})
-        return project.get("name") == PACKAGE
-    except (OSError, tomllib.TOMLDecodeError):
+        return isinstance(project, dict) and project.get("name") == PACKAGE
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return False
 
 
@@ -94,7 +95,8 @@ def _direct_url() -> dict:
 def inspect_installation() -> Installation:
     package_path = Path(__file__).resolve().parent
     direct = _direct_url()
-    editable = bool((direct.get("dir_info") or {}).get("editable"))
+    dir_info = direct.get("dir_info")
+    editable = isinstance(dir_info, dict) and dir_info.get("editable") is True
     repo = None
 
     url = direct.get("url")
@@ -248,8 +250,20 @@ def _remote_target(remote: str, ref: str) -> str:
         if len(fields) != 2 or fields[1] not in {ref, peeled} or fields[1] in rows:
             raise ContractError("update target response was ambiguous")
         rows[fields[1]] = fields[0]
+    if peeled in rows and (ref not in rows or not ref.startswith("refs/tags/")):
+        raise ContractError("update target response was ambiguous")
     target = rows.get(peeled, rows.get(ref))
-    if not _is_commit(target):
+    if not _is_commit(target) or any(not _is_commit(value) for value in rows.values()):
+        raise ContractError("requested update target was not a resolved commit")
+
+    # A remote ref name is not an object identity, and a 40-character object ID
+    # may name a tree, blob, or tag. Fetch only the resolved object into a
+    # disposable repository before trusting its actual type as an update target.
+    with tempfile.TemporaryDirectory(prefix="residual-update-") as tmp:
+        _run(["git", "init", "--quiet", tmp])
+        _run(["git", "-C", tmp, "fetch", "--quiet", "--depth=1", "--no-tags", remote, target])
+        object_type = _run(["git", "-C", tmp, "cat-file", "-t", target]).stdout.strip()
+    if object_type != "commit":
         raise ContractError("requested update target was not a resolved commit")
     return target
 
