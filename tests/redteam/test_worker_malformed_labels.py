@@ -10,6 +10,11 @@ class UnhashableString(str):
     __hash__ = None
 
 
+class HostileFormatString(UnhashableString):
+    def __format__(self, format_spec):
+        raise RuntimeError("hostile format")
+
+
 class WorkerMalformedLabelTests(unittest.TestCase):
     @staticmethod
     def _contract() -> WorkerContract:
@@ -74,6 +79,18 @@ class WorkerMalformedLabelTests(unittest.TestCase):
                         )
                         self.assertNotIn("code", event)
                         self.assertNotIn("fail_closed_state", event)
+
+    def test_hostile_field_format_preserves_stop_audit_and_violation(self):
+        for stop_fails in (False, True):
+            for audit_fails in (False, True):
+                with self.subTest(stop_fails=stop_fails, audit_fails=audit_fails):
+                    event = self._deny(
+                        "tool", HostileFormatString("allowed_tools"),
+                        stop_fails=stop_fails, audit_fails=audit_fails,
+                    )
+                    self.assertEqual(event["field"], "allowed_tools")
+                    self.assertNotIn("code", event)
+                    self.assertNotIn("fail_closed_state", event)
 
     def test_plain_string_auth_labels_keep_bounded_diagnostic_metadata(self):
         for boundary, field in (

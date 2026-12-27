@@ -210,7 +210,7 @@ class WorkerContract:
 class ContractViolation(WorkerContractError):
     def __init__(self, observation: dict[str, Any]):
         self.observation = json.loads(_canonical(observation))
-        super().__init__(f"worker contract violation: {observation['field']}")
+        super().__init__(f"worker contract violation: {self.observation['field']}")
 
 
 class AttemptGuard:
@@ -401,7 +401,7 @@ class AttemptGuard:
         with self._lock:
             self._active()
             try:
-                _integer(resident_bytes, "resident_bytes")
+                _integer(resident_bytes, "memory_limit_mb")
             except WorkerContractError:
                 self._violate("resource", "memory_limit_mb", {"reason": "memory_usage_unavailable"})
             if resident_bytes > self.contract.memory_limit_mb * 1024 * 1024:
