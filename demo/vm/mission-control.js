@@ -18,7 +18,10 @@ export async function sha256Hex(text) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
-export async function verifyEvidenceChain(rawFrames, missionId, traceRoot) {
+export async function verifyEvidenceChain(rawFrames, missionId, traceRoot, {allowUnrootedPrefix = false} = {}) {
+  if (!allowUnrootedPrefix && !/^[0-9a-f]{64}$/.test(traceRoot || '')) {
+    return { ok: false, reason: 'complete projection is missing a valid lowercase trace_root' };
+  }
   let head = '0'.repeat(64), count = 0;
   for (const raw of rawFrames) {
     const canon = evidenceEventCanonical(raw, missionId);
@@ -49,8 +52,13 @@ export async function verifyEvidenceChain(rawFrames, missionId, traceRoot) {
     head = event.sha256; count++;
   }
   if (!count) return { ok: false, reason: 'no evidence events' };
-  if (traceRoot && head !== traceRoot) return { ok: false, reason: 'chain head differs from the bound result trace_root' };
+  if (!allowUnrootedPrefix && head !== traceRoot) return { ok: false, reason: 'chain head differs from the bound result trace_root' };
   return { ok: true, count, head };
+}
+export function validMissionCompletion(data) {
+  const traceRoot = data?.result?.trace_root;
+  return !!(data?.verification?.result_bound && data.result &&
+    /^[0-9a-f]{64}$/.test(traceRoot || '') && data.verification.root === traceRoot);
 }
 const EV_SHORT = value => (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) ? value.slice(0, 12) + '\u2026' : String(value);
 function describeEvidence(event) {
@@ -85,7 +93,7 @@ function evSection(parent, label, text, verify) {
     try {
       const input = verify.kind === 'raw' ? text : JSON.stringify(text);
       const ok = await sha256Hex(input) === verify.expected;
-      button.textContent = ok ? '\u2713 matches the recorded hash' : '\u2717 MISMATCH \u2014 does not match the recorded hash';
+      button.textContent = ok ? '\u2713 matches the recorded hash' : '\u2717 MISMATCH — does not match the recorded hash';
       button.classList.add(ok ? 'mc-ev-pass' : 'mc-ev-fail');
     } catch { button.textContent = 'local recompute unavailable'; }
   };
@@ -130,7 +138,7 @@ export function mountMissionControl(host) {
 #mc-composer{border-top:1px solid #153823;padding:10px max(12px,calc((100% - 900px)/2));background:#000;position:sticky;bottom:0}#mc-composer textarea{width:100%;resize:vertical;max-height:180px}#mission-control .composer-row{display:flex;gap:8px;align-items:flex-end}#mission-control .composer-row textarea{flex:1}#mission-control .composer-row button{min-width:78px;height:42px}
 #mission-control details{border:1px solid #1c4328;padding:9px;margin:8px 0}#mission-control summary{cursor:pointer;color:#a8ffbf}#mission-control label{display:block;margin:8px 0 4px}#mission-control .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}#mission-control .row>label{flex:1;min-width:180px}#mission-control input[type=checkbox]{width:17px;height:17px;vertical-align:middle}
 #mission-control .notice{border-left:3px solid #39ff68;padding:9px 12px;background:#06130a;white-space:pre-wrap;overflow-wrap:anywhere}#mission-control pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow:auto;font:12px/1.55 monospace}#mission-control a{color:#8effa8}
-#mission-control .provider-guide{border:1px solid var(--g);background:#020902;padding:14px;margin:0 0 10px}#mission-control .provider-guide h2{font-size:15px;color:#fff;margin:0 0 6px}#mission-control .provider-steps{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}#mission-control .provider-step{border:1px solid var(--border);padding:9px;color:var(--muted)}#mission-control .provider-step b{display:block;color:var(--g);font-size:11px;margin-bottom:3px}#mission-control .provider-guide-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}#mission-control #mc-provider-frame{height:250px;margin-top:12px;border:1px solid var(--border);background:#000}
+#mission-control .provider-guide{border:1px solid var(--g);background:#020902;padding:14px;margin:0 0 10px}#mission-control .provider-guide h2{font-size:15px;color:#fff;margin:0 0 6px}#mission-control .provider-steps{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}#mission-control .provider-step{border:1px solid var(--border);padding:9px;color:var(--muted)}#mission-control .provider-step b{display:block;color:var(--g);font-size:11px;margin-bottom:3px}#mission-control .provider-guide-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}#mission-control .provider-guide-actions button{font-size:11px}#mission-control #mc-provider-frame{height:250px;margin-top:12px;border:1px solid var(--border);background:#000}
 #mission-control .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}#mission-control .cards details{margin:0}#mc-artifact-list{display:grid;gap:7px;margin:8px 0}#mc-artifact-list .artifact{display:flex;gap:8px;align-items:center;justify-content:space-between;border:1px solid #1c4328;padding:8px;border-radius:8px}
 #mission-control .preview-shell{border:1px solid #2a6940;border-radius:10px;overflow:hidden;background:#fff;margin-top:10px}#mission-control .preview-controls{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:7px 9px;background:#06130a;color:#a2b8a8}#mission-control iframe{display:block;width:100%;height:420px;border:0;background:#fff}
 #mc-inline-preview{margin-top:10px;min-width:min(760px,82vw)}
@@ -142,14 +150,14 @@ export function mountMissionControl(host) {
 <main>
 <section id="mc-chat-panel" class="panel"><div id="mc-chat"><div class="bubble assistant"><span class="meta">RESIDUAL</span>Give the harness a job. I’ll run it in the Linux guest, verify what can be verified, and keep the execution details in the background tabs.</div></div>
 <form id="mc-form"><div id="mc-composer"><section id="mc-provider-guide" class="provider-guide" hidden><h2>Connect Puter without leaving the lab</h2><div class="muted">RESIDUAL embeds provider setup here, outside the isolated VM runtime. Puter authentication may use its secure popup, but Mission Control stays open and your draft remains untouched.</div><div class="provider-steps"><div class="provider-step"><b>01 · LOAD</b>Load the provider SDK only after you choose to connect.</div><div class="provider-step"><b>02 · AUTHORIZE</b>Sign in directly with Puter. Credentials never enter RESIDUAL.</div><div class="provider-step"><b>03 · CONSENT</b>Approve this prompt before any model request is sent.</div></div><div class="provider-guide-actions"><button id="mc-provider-start" type="button" class="primary">Start guided setup</button><button id="mc-provider-cancel" type="button">Not now</button><span id="mc-provider-guide-state" class="muted">Nothing loaded yet.</span></div><iframe id="mc-provider-frame" title="Embedded Puter provider setup" credentialless hidden></iframe></section><div class="composer-row"><textarea id="mc-prompt" rows="2" maxlength="4000" placeholder="Build a calculator" required></textarea><button id="mc-run" class="primary" disabled>Send</button><button id="mc-stop" type="button" disabled>Stop</button></div>
-<details><summary>Run controls</summary><div class="row"><label>Execution<select id="mc-mode"><option value="build" selected>Build app / deliverable · real provider</option><option value="live">Source-grounded answer / review</option><option value="audit">Repository audit · no model</option></select></label><label>Call budget<select id="mc-budget"><option value="1">Quick · 1</option><option value="2" selected>Bounded · 2</option><option value="3">Repair · 3</option></select></label></div><label id="mc-files-label" for="mc-files">Optional reference repository paths</label><textarea id="mc-files" rows="2" placeholder="README.md\nresidual/engine.py"></textarea><label for="mc-required">Required literal text · one per line (optional)</label><textarea id="mc-required" rows="2" placeholder="Calculator"></textarea><div class="row"><label>Model<input id="mc-model" value="gpt-5-nano" maxlength="96"></label><label>Max output tokens<input id="mc-tokens" type="number" min="256" max="8192" value="8192"></label></div><label id="mc-consent-label"><input type="checkbox" id="mc-consent"> I authorize this prompt and selected source snapshots to my provider. Provider charges may apply.</label></details></div></form></section>
-<section id="mc-activity-panel" class="panel" hidden><h2>Background activity</h2><div id="mc-provider-state" class="notice" role="status">Builds and live prompts require a provider connection. Repository audit runs locally.</div><p id="mc-run-state" class="notice" role="status">Waiting for a mission.</p><div class="cards"><details open><summary>Mission</summary><p>Validated prompt, frozen sources and explicit checks become a real Task.</p></details><details><summary>Workers</summary><p>Bounded Harness dispatch and retry/counterexample feedback.</p></details><details><summary>Verifiers</summary><p>Mechanical artifact/source contracts. Semantic/code correctness stays UNKNOWN.</p></details><details><summary>Integration</summary><p>Accepted build files land only under the mission artifact directory.</p></details><details><summary>Policy / runtime</summary><p>Explicit consent plus source/call/token/time/file limits. No scripted model fallback.</p></details></div></section>
+<details><summary>Run controls</summary><div class="row"><label>Execution<select id="mc-mode"><option value="build" selected>Build app / deliverable · real provider</option><option value="live">Source-grounded answer / review</option><option value="audit">Repository audit · no model</option></select></label><label>Call budget<select id="mc-budget"><option value="1">Quick · 1</option><option value="2" selected>Bounded · 2</option><option value="3">Repair · 3</option></select></label></div><label id="mc-files-label" for="mc-files">Optional reference repository paths · at most 6 files</label><textarea id="mc-files" rows="2" placeholder="README.md\nresidual/engine.py"></textarea><label for="mc-required">Required literal text · one per line (optional)</label><textarea id="mc-required" rows="2" placeholder="Calculator"></textarea><div class="row"><label>Model<input id="mc-model" value="gpt-5-nano" maxlength="96"></label><label>Max output tokens<input id="mc-tokens" type="number" min="256" max="8192" value="8192"></label></div><label id="mc-consent-label"><input type="checkbox" id="mc-consent"> I authorize this prompt and selected source snapshots to my provider. Provider charges may apply.</label></details></div></form></section>
+<section id="mc-activity-panel" class="panel" hidden><h2>Background activity</h2><div id="mc-provider-state" class="notice" role="status">Builds and live prompts require a provider connection. Repository audit runs locally.</div><p id="mc-run-state" class="notice" role="status">Waiting for a mission.</p><div class="cards"><details open><summary>Mission</summary><p>Validated prompt, frozen sources and explicit checks become a real Task.</p></details><details open><summary>Workers</summary><p>Bounded Harness dispatch and retry/counterexample feedback.</p></details><details open><summary>Verifiers</summary><p>Mechanical artifact/source contracts. Semantic/code correctness stays UNKNOWN.</p></details><details open><summary>Integration</summary><p>Accepted build files land only under the mission artifact directory.</p></details><details open><summary>Policy / runtime</summary><p>Explicit consent plus source/call/token/time/file limits. No scripted model fallback.</p></details></div></section>
 <section id="mc-evidence-panel" class="panel" hidden><h2>Evidence and verification</h2><p class="muted">Hash-chained guest ledger events. Content-retaining events show the exact goal, dispatched packet, and model response, with in-browser hash recomputation. This panel is an inspection aid; the guest trace.jsonl and verify-trace remain authoritative.</p><section id="mc-result" hidden><p id="mc-verdict"></p><pre id="mc-answer"></pre><details id="mc-citations-box" hidden><summary>Checked source quotations</summary><pre id="mc-citations"></pre></details><p id="mc-path"></p><button id="mc-download" type="button">Download run evidence JSON</button><details open><summary>Metrics, receipts and result binding</summary><pre id="mc-json"></pre></details></section><details open><summary>Retained-ledger events</summary><div id="mc-events"></div></details></section>
 <section id="mc-files-panel" class="panel" hidden><h2>Generated files</h2><p class="muted">Files are saved in the guest and downloadable here. HTML apps can run in an opaque-origin sandbox with network access blocked. Previewing is not semantic verification.</p><section id="mc-artifacts" hidden><div id="mc-artifact-list"></div></section><p id="mc-preview-status" class="notice">No preview yet.</p><div id="mc-preview" class="preview-shell" hidden></div></section>
 </main>`;
   document.body.append(element);
   const $ = id => element.querySelector('#mc-' + id);
-  let active = null, result = null, events = [], rawFrames = [], carry = '', completed = false, running = false, currentAssistant = null;
+  let active = null, result = null, events = [], rawFrames = [], carry = '', completed = false, verifyingCompletion = false, running = false, currentAssistant = null;
   const provider = new ProviderSession((status, message) => { $('provider-state').textContent = message; $('provider-guide-state').textContent = message; $('connect').textContent = status === 'connected' ? 'Provider connected ✓' : 'Connect Puter'; if(status === 'connected') $('provider-guide').hidden = true; });
   const panels = ['chat','activity','evidence','files'];
   function selectTab(name) {
@@ -170,12 +178,63 @@ export function mountMissionControl(host) {
   function bubble(kind, text) { const node = document.createElement('div'); node.className = `bubble ${kind}`; const meta = document.createElement('span'); meta.className = 'meta'; meta.textContent = kind === 'user' ? 'YOU' : kind === 'assistant' ? 'RESIDUAL' : 'SYSTEM'; const body = document.createElement('div'); body.textContent = text; node.append(meta, body); $('chat').append(node); $('chat').scrollTop = $('chat').scrollHeight; return {node, body}; }
   function setAssistant(text) { if (!currentAssistant) currentAssistant = bubble('assistant', text); else currentAssistant.body.textContent = text; $('chat').scrollTop = $('chat').scrollHeight; }
   let evidenceGeneration = 0;
-  function clearEvidence() { evidenceGeneration++; result=null; events=[]; rawFrames=[]; carry=''; $('events').replaceChildren(); $('count').textContent='0'; $('result').hidden=true; $('artifact-list').replaceChildren(); $('preview').replaceChildren(); currentAssistant=null; for(const name of ['answer','citations','json','path','verdict'])$(name).textContent=''; }
-  function reset(mid) { evidenceGeneration++; active = mid; result = null; events = []; rawFrames = []; completed = false; currentAssistant = null; $('events').replaceChildren(); $('count').textContent = '0'; $('result').hidden = true; $('artifacts').hidden = true; $('artifact-list').replaceChildren(); $('citations-box').hidden = true; $('citations').textContent = ''; $('preview').hidden = true; $('preview').replaceChildren(); $('preview-status').textContent = 'No preview yet.'; }
+  function clearEvidence() { evidenceGeneration++; verifyingCompletion=false; result=null; events=[]; rawFrames=[]; carry=''; $('events').replaceChildren(); $('count').textContent='0'; $('result').hidden=true; $('artifact-list').replaceChildren(); $('preview').replaceChildren(); currentAssistant=null; for(const name of ['answer','citations','json','path','verdict'])$(name).textContent=''; }
+  function reset(mid) { evidenceGeneration++; active = mid; result = null; events = []; rawFrames = []; completed = false; verifyingCompletion = false; currentAssistant = null; $('events').replaceChildren(); $('count').textContent = '0'; $('result').hidden = true; $('artifacts').hidden = true; $('artifact-list').replaceChildren(); $('citations-box').hidden = true; $('citations').textContent = ''; $('preview').hidden = true; $('preview').replaceChildren(); $('preview-status').textContent = 'No preview yet.'; }
   function state(text) { $('run-state').textContent = text; if (active && !completed) setAssistant(text); }
   function downloadGenerated(path, content) { const url = URL.createObjectURL(new Blob([content], {type:'text/plain;charset=utf-8'})); const a = document.createElement('a'); a.href = url; a.download = path.split('/').pop() || 'artifact.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
   function renderArtifacts(bundle) { $('artifact-list').replaceChildren(); if (!bundle || !Array.isArray(bundle.files)) { $('artifacts').hidden = true; return; } $('artifacts').hidden = false; for (const file of bundle.files) { const row = document.createElement('div'), name = document.createElement('code'), button = document.createElement('button'); row.className='artifact'; name.textContent=file.path; button.type='button'; button.textContent='Download'; button.onclick=()=>downloadGenerated(file.path,file.content); row.append(name,button); $('artifact-list').append(row); } }
   function inlinePreview(bundle, targetBubble) { const shell = document.createElement('div'); shell.id = 'mc-inline-preview'; shell.className = 'preview-shell'; targetBubble.node.append(shell); renderPreview(shell, bundle, {frameId:'mc-inline-preview-frame'}); }
+  function rejectCompletion(event, reason, code='evidence_verification_failed') {
+    state(`Mission completion rejected: ${reason}`);
+    completed=true; verifyingCompletion=false; result=null; provider.end(); active=null;
+    $('result').hidden=true; $('artifacts').hidden=true; $('preview').hidden=true; $('preview').replaceChildren();
+    const note=document.createElement('p'); note.className='mc-ev-chain';
+    note.textContent=code==='invalid_trace_binding'
+      ? 'Browser rejected the mission completion: missing or invalid trace binding · inspect the retained guest trace.jsonl; verify-trace remains authoritative'
+      : `Browser could not re-verify the projected trace chain: ${reason} · no result or artifacts accepted · inspect the retained guest trace.jsonl; verify-trace remains authoritative`;
+    $('events').prepend(note);
+    element.dispatchEvent(new CustomEvent('residual:mission-rejected',{detail:{event,code,reason}}));
+  }
+  function acceptCompletion(event, proof) {
+    const data=event.data;
+    result={summary:data,events:[...events],projection_frames:[...rawFrames]}; completed=true; verifyingCompletion=false; provider.end(); active=null; $('result').hidden=false;
+    const build=data.execution==='generated_artifacts', live=data.execution==='live_provider';
+    if (build) {
+      const bundle=data.result.values.build; $('verdict').textContent=`${data.status.toUpperCase()} · evidence integrity checked · CODE CORRECTNESS: UNKNOWN — generated files were not automatically certified`;
+      $('answer').textContent=bundle?.summary || JSON.stringify(data.result.unresolved,null,2); renderArtifacts(bundle); $('citations-box').hidden=true;
+      $('path').textContent=`Guest files: ${data.output}/result.json · trace.jsonl · artifacts/manifest.json · artifacts/*`;
+      $('preview').hidden=false; renderPreview($('preview'),bundle,{frameId:'mc-preview-frame',status:$('preview-status')});
+      currentAssistant = bubble('assistant', bundle?.summary || 'Build completed.'); inlinePreview(bundle,currentAssistant);
+      const note=document.createElement('div'); note.className='muted'; note.textContent='The preview runs generated client-side code in an isolated sandbox with network blocked. Interact with it to verify behavior; RESIDUAL still reports code correctness as UNKNOWN.'; currentAssistant.node.append(note);
+      $('run-state').textContent=`${data.status.toUpperCase()} · generated files saved under ${data.output}/artifacts/`;
+    } else {
+      $('artifacts').hidden=true; $('preview').hidden=true;
+      $('verdict').textContent=`${data.status.toUpperCase()} · evidence integrity checked · ${live?'SEMANTIC CORRECTNESS: UNKNOWN — human review required':'deterministic source inventory only — not a security audit'}`;
+      const text=data.result.values.answer?.text || JSON.stringify(data.result.values.inventory || data.result.unresolved,null,2); $('answer').textContent=text; currentAssistant=bubble('assistant',text);
+      $('citations-box').hidden=!live||!data.result.values.answer; $('citations').textContent=(data.result.values.answer?.citations||[]).map(c=>`${data.source_paths[c.artifact_id]||c.artifact_id}:${c.start_line}-${c.end_line}\n${c.quote}`).join('\n\n');
+      $('path').textContent=`Guest files: ${data.output}/result.json · trace.jsonl · ${live?'answer.md (only if accepted)':'sources.json'}`;
+      $('run-state').textContent=`${data.status.toUpperCase()} · ${data.output}`;
+    }
+    $('json').textContent=JSON.stringify({metrics:data.result.metrics,receipts:data.result.receipts,verification:data.verification,unresolved:data.result.unresolved,generated_files:data.generated_files||[]},null,2);
+    const note=document.createElement('p'); note.className='mc-ev-chain';
+    note.textContent=`Browser re-verified the projected trace chain: ${proof.count} events · head ${proof.head.slice(0,12)}… matches the bound result root ✓ · the guest trace.jsonl and verify-trace remain authoritative`;
+    $('events').prepend(note);
+    element.dispatchEvent(new CustomEvent('residual:mission-verified',{detail:{event,proof}}));
+  }
+  async function completeAfterProof(event) {
+    const generation=evidenceGeneration,mid=event.mission_id;
+    verifyingCompletion=true;
+    state('Verifying the projected evidence chain before accepting this result…');
+    let proof;
+    try { proof=await verifyEvidenceChain([...rawFrames],mid,event.data.result.trace_root); }
+    catch {
+      if(generation===evidenceGeneration)rejectCompletion(event,'browser verifier exception','verifier_exception');
+      return;
+    }
+    if(generation!==evidenceGeneration)return;
+    if(!proof?.ok){rejectCompletion(event,proof?.reason||'browser verifier returned no proof');return}
+    acceptCompletion(event,proof);
+  }
   function consume(event, rawFrame) {
     if (!event || !validId(event.mission_id)) return;
     if (event.kind === 'mission_started' && !active) { reset(event.mission_id); bubble('system', `CLI mission ${event.mission_id} projected into Mission Control.`); }
@@ -184,38 +243,14 @@ export function mountMissionControl(host) {
     if (event.kind === 'mission_started') state(`Running ${event.mission_id} in the Linux guest…`);
     if (event.kind === 'evidence') { if (!data || data.seq !== events.length || events.length >= 300 || typeof data.kind !== 'string') { state('Evidence projection out of sequence. Inspect the retained guest trace.'); return; } events.push(data); rawFrames.push(typeof rawFrame === 'string' ? rawFrame : null); $('count').textContent=String(events.length); $('events').append(renderEvidenceEvent(data)); state(`Working · ${data.kind} · ${events.length} evidence events`); }
     if (event.kind === 'inference_requested' && data && validRequest(data.request_id)) { state('Waiting for the authorized provider response…'); const mid=active; provider.infer(mid,data).then(reply=>host.mailbox(`/${mid}-${data.request_id}.json`,JSON.stringify(reply))).catch(()=>state('Provider transport failed. The guest will fail closed or time out.')); }
-    if (event.kind === 'mission_error') { completed=true; setAssistant('Mission failed without a verified result. Open Activity or Terminal for the failure path.'); provider.end(); active=null; }
+    if (event.kind === 'mission_error') { evidenceGeneration++; verifyingCompletion=false; completed=true; setAssistant('Mission failed without a verified result. Open Activity or Terminal for the failure path.'); provider.end(); active=null; }
     if (event.kind === 'mission_finished') {
-      const traceRoot = data?.result?.trace_root;
-      if (!data?.verification?.result_bound || !data.result || !/^[0-9a-f]{64}$/.test(traceRoot || '') || data.verification.root !== traceRoot) { state('Result projection is missing its trace binding. Inspect the guest.'); return; }
-      result={summary:data,events:[...events],projection_frames:[...rawFrames]}; completed=true; provider.end(); active=null; $('result').hidden=false;
-      const build=data.execution==='generated_artifacts', live=data.execution==='live_provider';
-      if (build) {
-        const bundle=data.result.values.build; $('verdict').textContent=`${data.status.toUpperCase()} · evidence integrity checked · CODE CORRECTNESS: UNKNOWN — generated files were not automatically certified`;
-        $('answer').textContent=bundle?.summary || JSON.stringify(data.result.unresolved,null,2); renderArtifacts(bundle); $('citations-box').hidden=true;
-        $('path').textContent=`Guest files: ${data.output}/result.json · trace.jsonl · artifacts/manifest.json · artifacts/*`;
-        $('preview').hidden=false; renderPreview($('preview'),bundle,{frameId:'mc-preview-frame',status:$('preview-status')});
-        currentAssistant = bubble('assistant', bundle?.summary || 'Build completed.'); inlinePreview(bundle,currentAssistant);
-        const note=document.createElement('div'); note.className='muted'; note.textContent='The preview runs generated client-side code in an isolated sandbox with network blocked. Interact with it to verify behavior; RESIDUAL still reports code correctness as UNKNOWN.'; currentAssistant.node.append(note);
-        $('run-state').textContent=`${data.status.toUpperCase()} · generated files saved under ${data.output}/artifacts/`;
-      } else {
-        $('artifacts').hidden=true; $('preview').hidden=true;
-        $('verdict').textContent=`${data.status.toUpperCase()} · evidence integrity checked · ${live?'SEMANTIC CORRECTNESS: UNKNOWN — human review required':'deterministic source inventory only — not a security audit'}`;
-        const text=data.result.values.answer?.text || JSON.stringify(data.result.values.inventory || data.result.unresolved,null,2); $('answer').textContent=text; currentAssistant=bubble('assistant',text);
-        $('citations-box').hidden=!live||!data.result.values.answer; $('citations').textContent=(data.result.values.answer?.citations||[]).map(c=>`${data.source_paths[c.artifact_id]||c.artifact_id}:${c.start_line}-${c.end_line}\n${c.quote}`).join('\n\n');
-        $('path').textContent=`Guest files: ${data.output}/result.json · trace.jsonl · ${live?'answer.md (only if accepted)':'sources.json'}`;
-        $('run-state').textContent=`${data.status.toUpperCase()} · ${data.output}`;
+      if (completed || verifyingCompletion) return;
+      if (!validMissionCompletion(data)) {
+        rejectCompletion(event, 'Result projection is missing its trace binding. Inspect the guest.', 'invalid_trace_binding');
+        return;
       }
-      $('json').textContent=JSON.stringify({metrics:data.result.metrics,receipts:data.result.receipts,verification:data.verification,unresolved:data.result.unresolved,generated_files:data.generated_files||[]},null,2);
-      const generation=evidenceGeneration;
-      verifyEvidenceChain([...rawFrames], event.mission_id, data.result.trace_root).then(proof => {
-        if(generation!==evidenceGeneration)return;
-        const note=document.createElement('p'); note.className='mc-ev-chain';
-        note.textContent = proof.ok
-          ? `Browser re-verified the projected trace chain: ${proof.count} events \u00b7 head ${proof.head.slice(0,12)}\u2026 matches the bound result root \u2713 \u00b7 the guest trace.jsonl and verify-trace remain authoritative`
-          : `Browser could not re-verify the projected trace chain: ${proof.reason} \u00b7 inspect the retained guest trace.jsonl`;
-        $('events').prepend(note);
-      });
+      completeAfterProof(event);
     }
   }
   function onOutput(text) { carry+=text; const prefix='\x1b]777;RESIDUAL;'; while(true){ const start=carry.indexOf(prefix); if(start<0){carry=carry.slice(-prefix.length);break;} if(start)carry=carry.slice(start); const end=carry.indexOf('\x07',prefix.length); if(end<0)break; try{const bin=atob(carry.slice(prefix.length,end).replace(/-/g,'+').replace(/_/g,'/'));const decoded=new TextDecoder().decode(Uint8Array.from(bin,c=>c.charCodeAt(0)));consume(JSON.parse(decoded),decoded);}catch{state('Malformed guest projection ignored. Verify the trace in Terminal.');} carry=carry.slice(end+1);} if(carry.length>400000){carry='';state('Guest projection exceeded its byte limit.');} }
@@ -225,5 +260,5 @@ export function mountMissionControl(host) {
   $('stop').onclick=async()=>{if(!active)return;const mid=active;provider.end();try{await host.mailbox(`/${mid}-cancel.json`,'{}');state('Stop requested. A provider request already sent may still incur charges.');}catch{state('Provider authorization revoked, but the guest stop signal could not be written.');}};
   $('download').onclick=()=>{if(!result)return;const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=`${result.summary.result.task_id}-evidence.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
   const timer=setInterval(()=>{provider.checkConnection();const health=runtimeHealth(),ready=health==='ready',poisoned=health==='poisoned';$('runtime').textContent=poisoned?'GUEST FAILED · RESTART REQUIRED':ready?'LINUX · READY':'GUEST STARTING';$('restart').hidden=!poisoned||typeof host.restart!=='function';$('restart').disabled=!poisoned||!!active||running;$('run').disabled=!ready||!!active||running;$('stop').disabled=!active;},300);
-  return {onOutput,connectProvider,clearEvidence,destroy(){clearInterval(timer);provider.close();element.remove();}};
+  return {element,onOutput,connectProvider,clearEvidence,destroy(){evidenceGeneration++;verifyingCompletion=false;clearInterval(timer);provider.close();element.remove();}};
 }
