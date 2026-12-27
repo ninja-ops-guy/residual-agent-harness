@@ -290,7 +290,24 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual((source / "tracked.txt").read_text(), "official")
             self.assertEqual(_fixture_git(source, "remote", "get-url", "origin"), "../remote")
 
-    def _assert_source_local_rewrite_refused(self, included):
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_git_facts_reads_effective_worktree_origin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            _fixture_init(source)
+            _fixture_commit(source, "tracked.txt", "fixture")
+            _fixture_git(source, "config", "--local", "remote.origin.url", "../local")
+            _fixture_git(source, "config", "--local", "extensions.worktreeConfig", "true")
+            _fixture_git(source, "config", "--worktree", "remote.origin.url", "../worktree")
+
+            self.assertEqual(_git_facts(source)["origin"], "../worktree")
+            self.assertEqual(
+                _fixture_git(source, "config", "--local", "--get", "remote.origin.url"),
+                "../local",
+            )
+            self.assertIn("remote", (source / ".git" / "config.worktree").read_text())
+
+    def _assert_source_url_rewrite_refused(self, scope="local", included=False):
         for operation_name in ("status", "update"):
             with self.subTest(operation=operation_name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -311,19 +328,23 @@ class MaintenanceTests(unittest.TestCase):
                 )
                 _fixture_commit(remote, "tracked.txt", "official")
                 rewritten = decoy.as_posix()
+                config_scope = ("--worktree",) if scope == "worktree" else ("--local",)
+                origin = "../remote"
+                if scope == "worktree":
+                    _fixture_git(source, "config", "--local", "extensions.worktreeConfig", "true")
                 if included:
-                    include = source / ".git" / "included.config"
-                    include.write_text(f'[url "{rewritten}"]\n\tinsteadOf = ../remote\n')
-                    _fixture_git(source, "config", "--local", "include.path", str(include))
+                    include = source / ".git" / f"{scope}-included.config"
+                    include.write_text(f'[url "{rewritten}"]\n\tinsteadOf = {origin}\n')
+                    _fixture_git(source, "config", *config_scope, "include.path", str(include))
                 else:
-                    _fixture_git(source, "config", f"url.{rewritten}.insteadOf", "../remote")
+                    _fixture_git(source, "config", *config_scope, f"url.{rewritten}.insteadOf", origin)
 
-                # Establish that the source-local attack really rewrites the
-                # legacy remote get-url view before exercising either API.
+                # Establish that the source local/worktree attack really
+                # rewrites the legacy remote get-url view before either API.
                 self.assertEqual(_fixture_git(source, "remote", "get-url", "origin"), rewritten)
                 self.assertEqual(
-                    _fixture_git(source, "config", "--local", "--get", "remote.origin.url"),
-                    "../remote",
+                    _fixture_git(source, "config", "--includes", "--get", "remote.origin.url"),
+                    origin,
                 )
                 _fixture_git(source, "status", "--porcelain", "--untracked-files=all")
                 source_before = _fixture_git_snapshot(source)
@@ -341,7 +362,7 @@ class MaintenanceTests(unittest.TestCase):
                          side_effect=AssertionError("target resolution must not be reached"),
                      ) as resolve:
                     with self.assertRaisesRegex(
-                        ContractError, "source-local Git URL rewrites are unsupported"
+                        ContractError, r"source local\+worktree Git URL rewrites are unsupported"
                     ):
                         operation()
 
@@ -354,19 +375,28 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertEqual((decoy / "tracked.txt").read_text(), "stale-mid")
                 self.assertFalse((source / ".git" / "FETCH_HEAD").exists())
                 self.assertFalse((decoy / ".git" / "FETCH_HEAD").exists())
+                self.assertEqual(_git_facts(source)["origin"], origin)
                 self.assertEqual(
-                    _fixture_git(source, "config", "--local", "--get", "remote.origin.url"),
-                    "../remote",
+                    _fixture_git(source, "config", "--includes", "--get", "remote.origin.url"),
+                    origin,
                 )
                 self.assertEqual(_fixture_git(source, "remote", "get-url", "origin"), rewritten)
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_source_local_url_rewrite_refuses_status_and_update(self):
-        self._assert_source_local_rewrite_refused(included=False)
+        self._assert_source_url_rewrite_refused()
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_included_source_local_url_rewrite_refuses_status_and_update(self):
-        self._assert_source_local_rewrite_refused(included=True)
+        self._assert_source_url_rewrite_refused(included=True)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_source_worktree_url_rewrite_refuses_status_and_update(self):
+        self._assert_source_url_rewrite_refused(scope="worktree")
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_included_source_worktree_url_rewrite_refuses_status_and_update(self):
+        self._assert_source_url_rewrite_refused(scope="worktree", included=True)
 
     def test_source_url_rewrite_query_errors_fail_closed(self):
         install = Installation("source-checkout", "/repo/residual", "/repo", False)
@@ -642,7 +672,7 @@ class MaintenanceTests(unittest.TestCase):
             ),
             "peeled-only branch": (
                 "refs/heads/main",
-                f"{commit}\trefs/heads/main^{{}}\n",
+                f"{'1' * 40}\trefs/heads/main^{{}}\n",
             ),
             "peeled-only tag": (
                 "refs/tags/v0.5.0",

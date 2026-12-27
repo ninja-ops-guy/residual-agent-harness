@@ -151,10 +151,10 @@ def _git_facts(repo: Path) -> dict:
         facts["source_head"] = _git(repo, "rev-parse", "HEAD")
         facts["source_branch"] = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
         facts["working_tree_clean"] = not bool(_git(repo, "status", "--porcelain", "--untracked-files=all"))
-        # Read the configured value, not `remote get-url`, which applies
-        # source-local url.*.insteadOf rules before update target resolution.
+        # Read the effective source local+worktree value, not `remote get-url`,
+        # which applies url.*.insteadOf rules before update target resolution.
         facts["origin"] = _git(
-            repo, "config", "--local", "--includes", "--get", "remote.origin.url",
+            repo, "config", "--includes", "--get", "remote.origin.url",
         )
     except ContractError:
         pass
@@ -270,21 +270,22 @@ def _isolated_git_env() -> dict[str, str]:
 
 
 def _assert_no_source_url_rewrites(repo: Path) -> None:
-    """Refuse source-local URL rewrites, including recursively included files."""
-    # A source-local rule can redirect both the disposable verification and the
-    # later source fetch to a different repository. This configuration is an
-    # explicitly unsupported boundary: detect it before either operation, and
-    # treat an unreadable/invalid direct or include.path configuration as unsafe.
+    """Refuse source local+worktree URL rewrites and recursive includes."""
+    # A source local or worktree rule can redirect both disposable verification
+    # and the later source fetch to a different repository. This configuration
+    # is an explicitly unsupported boundary: detect it before either operation,
+    # and treat an unreadable/invalid direct or include.path configuration as
+    # unsafe. Global, system, and command-injected configuration are disabled.
     result = _run([
-        "git", "-C", str(repo), "config", "--local", "--includes",
+        "git", "-C", str(repo), "config", "--includes",
         "--get-regexp", r"^url\..*\.insteadof$",
     ], check=False, env=_isolated_git_env())
     if result.returncode == 1 and not result.stdout:
         return
     if result.returncode == 0:
-        raise ContractError("source-local Git URL rewrites are unsupported; update refused")
+        raise ContractError("source local+worktree Git URL rewrites are unsupported; update refused")
     raise ContractError(
-        "source-local Git URL rewrite configuration could not be verified; update refused"
+        "source local+worktree Git URL rewrite configuration could not be verified; update refused"
     )
 
 
