@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -10,10 +11,41 @@ from unittest.mock import patch
 
 from residual.core import ContractError
 from residual.maintenance import (
-    Installation, _remote_target, _repo_from_path, _run,
+    Installation, _git_facts, _isolated_git_env, _remote_target, _repo_from_path, _run,
     doctor_report, format_update, inspect_installation, perform_update, update_status,
 )
 from residual.version import current_version
+
+
+def _fixture_git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout.strip()
+
+
+def _fixture_init(repo):
+    subprocess.run(
+        ["git", "init", "--quiet", "--object-format=sha1", "--initial-branch=main", str(repo)],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    _fixture_git(repo, "config", "user.name", "RESIDUAL Test")
+    _fixture_git(repo, "config", "user.email", "residual@example.invalid")
+
+
+def _fixture_commit(repo, name, content):
+    (repo / name).write_text(content)
+    _fixture_git(repo, "add", name)
+    _fixture_git(repo, "commit", "--quiet", "-m", content)
+    return _fixture_git(repo, "rev-parse", "HEAD")
+
+
+def _fixture_git_snapshot(repo):
+    git_dir = repo / ".git"
+    return {
+        str(path.relative_to(git_dir)): path.read_bytes()
+        for path in git_dir.rglob("*") if path.is_file()
+    }
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -90,6 +122,64 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("FETCH_HEAD", flat)
         self.assertNotIn("reset", flat)
         self.assertNotIn("stash", flat)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_source_update_isolates_facts_and_mutation_from_git_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            source = root / "source"
+            external = root / "external"
+            _fixture_init(remote)
+            _fixture_init(external)
+            before = _fixture_commit(remote, "tracked.txt", "old")
+            subprocess.run(
+                ["git", "clone", "--quiet", str(remote), str(source)],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            target = _fixture_commit(remote, "tracked.txt", "new")
+            external_head = _fixture_commit(external, "sentinel.txt", "external")
+            _fixture_git(external, "remote", "add", "origin", str(remote))
+            external_refs = _fixture_git(external, "show-ref")
+            external_before = _fixture_git_snapshot(external)
+            external_git = external / ".git"
+            environment = os.environ.copy()
+            environment.update({
+                "GIT_DIR": str(external_git),
+                "GIT_WORK_TREE": str(external),
+                "GIT_COMMON_DIR": str(external_git),
+                "GIT_INDEX_FILE": str(external_git / "index"),
+                "GIT_OBJECT_DIRECTORY": str(external_git / "objects"),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(external_git / "objects"),
+                "GIT_CONFIG_GLOBAL": str(external_git / "config"),
+                "GIT_CONFIG_SYSTEM": str(external_git / "config"),
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "core.worktree",
+                "GIT_CONFIG_VALUE_0": str(external),
+                "GIT_DEFAULT_HASH": "sha256",
+            })
+            install = Installation("source-checkout", str(source / "residual"), str(source), False)
+
+            with patch.dict("os.environ", environment, clear=True), \
+                 patch("residual.maintenance.inspect_installation", return_value=install):
+                facts = _git_facts(source)
+                result = perform_update()
+
+            self.assertEqual(facts, {
+                "source_head": before,
+                "source_branch": "main",
+                "working_tree_clean": True,
+                "origin": str(remote),
+            })
+            self.assertTrue(result["updated"])
+            self.assertEqual(result["from_revision"], before)
+            self.assertEqual(result["to_revision"], target)
+            self.assertEqual(_fixture_git(source, "rev-parse", "HEAD"), target)
+            self.assertEqual((source / "tracked.txt").read_text(), "new")
+            self.assertEqual(_fixture_git(external, "rev-parse", "HEAD"), external_head)
+            self.assertEqual(_fixture_git(external, "show-ref"), external_refs)
+            self.assertFalse((external_git / "FETCH_HEAD").exists())
+            self.assertEqual(_fixture_git_snapshot(external), external_before)
 
     def test_unresolved_source_installation_refuses_update_without_pip(self):
         for method in ("editable", "source-checkout"):
@@ -174,26 +264,28 @@ class MaintenanceTests(unittest.TestCase):
         commit = "2" * 40
         ref = "refs/tags/v0.5.0"
         responses = iter([
+            type("Result", (), {"stdout": ""})(),
             type("Result", (), {
                 "stdout": f"{tag_object}\t{ref}\n{commit}\t{ref}^{{}}\n"
             })(),
-            type("Result", (), {"stdout": ""})(),
             type("Result", (), {"stdout": ""})(),
             type("Result", (), {"stdout": "commit\n"})(),
         ])
         with patch("residual.maintenance.shutil.which", return_value="/usr/bin/git"), \
              patch("residual.maintenance._run", side_effect=lambda *args, **kwargs: next(responses)) as run:
             self.assertEqual(_remote_target("origin", ref), commit)
+        init = run.call_args_list[0].args[0]
+        resolve = run.call_args_list[1].args[0]
+        self.assertEqual(init[:2], ["git", "-C"])
+        self.assertEqual(init[3:], ["init", "--quiet", "--object-format=sha1"])
+        self.assertEqual(resolve[:3], ["git", "-C", init[2]])
         self.assertEqual(
-            run.call_args_list[0].args[0],
-            ["git", "ls-remote", "--exit-code", "origin", ref, ref + "^{}"],
-        )
-        self.assertEqual(
-            run.call_args_list[1].args[0][:-1],
-            ["git", "init", "--quiet", "--object-format=sha1"],
+            resolve[3:], ["ls-remote", "--exit-code", "origin", ref, ref + "^{}"],
         )
         self.assertIn(commit, run.call_args_list[-2].args[0])
         self.assertEqual(run.call_args_list[-1].args[0][-2:], ["-t", commit])
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_remote_target_isolates_disposable_repo_from_git_environment(self):
@@ -257,6 +349,78 @@ class MaintenanceTests(unittest.TestCase):
             }
             self.assertEqual(after, before)
 
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_remote_target_ignores_caller_local_url_redirection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            official = root / "official"
+            redirected = root / "redirected"
+            caller = root / "caller"
+            _fixture_init(official)
+            old = _fixture_commit(official, "tracked.txt", "old")
+            subprocess.run(
+                ["git", "clone", "--quiet", str(official), str(redirected)],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            target = _fixture_commit(official, "tracked.txt", "new")
+            _fixture_init(caller)
+            _fixture_git(caller, "config", f"url.{redirected}.insteadOf", str(official))
+
+            with contextlib.chdir(caller):
+                resolved = _remote_target(str(official), "refs/heads/main")
+
+            self.assertNotEqual(resolved, old)
+            self.assertEqual(resolved, target)
+            self.assertEqual(_fixture_git(official, "rev-parse", "HEAD"), target)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_remote_target_global_url_rewrites_are_intentionally_unsupported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            config = root / "global.gitconfig"
+            _fixture_init(remote)
+            _fixture_commit(remote, "tracked.txt", "fixture")
+            config.write_text(f'[url "{remote}"]\n\tinsteadOf = fixture-official\n')
+            with patch.dict("os.environ", {"GIT_CONFIG_GLOBAL": str(config)}, clear=False):
+                with self.assertRaisesRegex(ContractError, "maintenance command failed: git"):
+                    _remote_target("fixture-official", "refs/heads/main")
+
+    def test_git_environment_allowlist_excludes_repository_config_and_command_overrides(self):
+        allowed = {
+            "GIT_ASKPASS": "/credential/helper",
+            "GIT_HTTP_USER_AGENT": "residual-update",
+            "GIT_HTTP_PROXY_AUTHMETHOD": "basic",
+        }
+        blocked = {
+            "GIT_DIR": "/external/.git",
+            "GIT_WORK_TREE": "/external",
+            "GIT_INDEX_FILE": "/external/.git/index",
+            "GIT_OBJECT_DIRECTORY": "/external/.git/objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/external/.git/objects",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.worktree",
+            "GIT_CONFIG_VALUE_0": "/external",
+            "GIT_CONFIG_PARAMETERS": "'url.x.insteadOf=official'",
+            "GIT_DEFAULT_HASH": "sha256",
+            "GIT_SSH_COMMAND": "attacker-command",
+            "GIT_TRACE": "/external/trace",
+        }
+        with patch.dict("os.environ", {
+            **allowed, **blocked, "GIT_CONFIG_GLOBAL": "/external/config",
+            "HTTPS_PROXY": "http://proxy.example.invalid", "PATH": os.environ["PATH"],
+        }, clear=True):
+            environment = _isolated_git_env()
+
+        for key, value in allowed.items():
+            self.assertEqual(environment[key], value)
+        for key in blocked:
+            self.assertNotIn(key, environment)
+        self.assertEqual(environment["HTTPS_PROXY"], "http://proxy.example.invalid")
+        self.assertEqual(environment["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(environment["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(environment["GIT_TERMINAL_PROMPT"], "0")
+
     def test_remote_target_rejects_contradictory_response_shapes(self):
         commit = "2" * 40
         cases = {
@@ -284,7 +448,7 @@ class MaintenanceTests(unittest.TestCase):
                      patch("residual.maintenance._run", return_value=result) as run:
                     with self.assertRaisesRegex(ContractError, "ambiguous"):
                         _remote_target("origin", ref)
-                run.assert_called_once()
+                self.assertEqual(run.call_count, 2)
 
     def test_remote_target_rejects_non_commit_identity(self):
         result = type("Result", (), {"stdout": "main-is-not-a-commit\trefs/heads/main\n"})()
@@ -292,7 +456,7 @@ class MaintenanceTests(unittest.TestCase):
              patch("residual.maintenance._run", return_value=result) as run:
             with self.assertRaisesRegex(ContractError, "resolved commit"):
                 _remote_target("origin", "refs/heads/main")
-        run.assert_called_once()
+        self.assertEqual(run.call_count, 2)
 
     def test_remote_target_rejects_tag_to_tree_or_blob(self):
         tag_object = "1" * 40
@@ -305,8 +469,8 @@ class MaintenanceTests(unittest.TestCase):
                     if annotated:
                         stdout = f"{tag_object}\t{ref}\n{target}\t{ref}^{{}}\n"
                     responses = iter([
-                        type("Result", (), {"stdout": stdout})(),
                         type("Result", (), {"stdout": ""})(),
+                        type("Result", (), {"stdout": stdout})(),
                         type("Result", (), {"stdout": ""})(),
                         type("Result", (), {"stdout": f"{object_type}\n"})(),
                     ])
