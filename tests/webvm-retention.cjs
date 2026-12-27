@@ -32,9 +32,9 @@ const root=path.resolve(__dirname,'..');
    const payload=()=>({mission_id:mid,frames:[...chain.frames],trace_root:root,truncated:false});
    check('persist',storeEvidence(id,payload()));check('exact frame roundtrip',JSON.parse(localStorage.getItem(ek)).frames[0]===frame);
    localStorage.setItem('residual.chat.current.v2',id);localStorage.setItem(sk,JSON.stringify({version:2,id,turns:[],revision:0}));localStorage.setItem('residual.chat.index.v2',JSON.stringify([{id,title:'test'}]));
-   let deferHost=false,hostRunResolve;
+   let deferHost=false,failNextHost=false,hostRunResolve;
    const mount=()=>{
-    const mounted=mountMissionControl({ready:()=>true,focus(){},run(){return new Promise(resolve=>{hostRunResolve=resolve})},mailbox(){}});
+    const mounted=mountMissionControl({ready:()=>true,focus(){},run(){if(failNextHost)return Promise.reject(Error('synthetic submission failure'));return new Promise(resolve=>{hostRunResolve=resolve})},mailbox(){}});
     // Ordinary runs settle after core's terminal event. Explicit deferHost cases
     // resolve earlier to exercise host/proof ordering without provider workloads.
     const settle=()=>{if(!deferHost)hostRunResolve?.({status:'terminal'})};
@@ -94,8 +94,8 @@ const root=path.resolve(__dirname,'..');
 
    localStorage.removeItem(ek);
    async function beginMission(prompt){
-    document.querySelector('#mc-mode').value='audit';document.querySelector('#mc-mode').dispatchEvent(new Event('change'));document.querySelector('#mc-prompt').value=prompt;document.querySelector('#mc-form').requestSubmit();await tick();
-    const session=JSON.parse(localStorage.getItem(sk));const missionId=session.turns.filter(turn=>turn.role==='user').at(-1).mission_id;
+    await tick();document.querySelector('#mc-mode').value='audit';document.querySelector('#mc-mode').dispatchEvent(new Event('change'));document.querySelector('#mc-prompt').value=prompt;document.querySelector('#mc-form').requestSubmit();await tick();
+    const session=JSON.parse(localStorage.getItem(sk));const userTurn=session.turns.filter(turn=>turn.role==='user').at(-1);if(userTurn.text!==prompt)throw Error(`mission submission did not start: ${prompt}`);const missionId=userTurn.mission_id;
     emit({kind:'mission_started',mission_id:missionId,data:{}});return missionId;
    }
    const emit=value=>{const decoded=JSON.stringify(value),encoded=btoa(decoded).replaceAll('+','-').replaceAll('/','_');ui.onOutput('\x1b]777;RESIDUAL;'+encoded+'\x07')};
@@ -193,7 +193,27 @@ const root=path.resolve(__dirname,'..');
    check('valid evidence and mission_finished after incomplete host settlement remain fenced',incompleteRejections===1&&localStorage.getItem(sk)===settledTranscript&&noCoreAcceptance()&&noWrapperAcceptance(liveMid,incompleteBundle.summary));
    emit(JSON.parse(await lateEvidence(liveMid,incompleteChain,true)));await tick();
    check('tampered evidence after incomplete host settlement cannot reopen or repersist the request',incompleteRejections===1&&localStorage.getItem(sk)===settledTranscript&&noCoreAcceptance()&&noWrapperAcceptance(liveMid,incompleteBundle.summary));
+   emit({kind:'mission_started',mission_id:liveMid,data:{}});
+   for(const frame of incompleteChain.frames)emit(JSON.parse(frame));
+   emit(completion(liveMid,incompleteChain.root,incompleteBundle,incompleteChain.result));
+   await tick();
+   check('duplicate mission_started after incomplete settlement cannot reopen core or world',incompleteRejections===1&&localStorage.getItem(sk)===settledTranscript&&noCoreAcceptance()&&noWrapperAcceptance(liveMid,incompleteBundle.summary)&&document.querySelector('#mc-run-state').textContent.includes('rejected'));
+   emit(JSON.parse(await lateEvidence(liveMid,incompleteChain,true)));emit(completion(liveMid,incompleteChain.root,incompleteBundle,incompleteChain.result));await tick();
+   let rejectedDownloadAttempts=0;const rejectedCreateObjectURL=URL.createObjectURL;URL.createObjectURL=blob=>{rejectedDownloadAttempts++;return rejectedCreateObjectURL.call(URL,blob)};try{document.querySelector('#mc-download').click()}finally{URL.createObjectURL=rejectedCreateObjectURL}
+   check('tampered projection after duplicate start preserves exactly-once incomplete settlement and released controls',incompleteRejections===1&&localStorage.getItem(sk)===settledTranscript&&JSON.parse(localStorage.getItem(sk)).turns.filter(turn=>turn.role==='assistant'&&turn.mission_id===liveMid).length===1&&noCoreAcceptance()&&noWrapperAcceptance(liveMid,incompleteBundle.summary)&&rejectedDownloadAttempts===0&&!document.querySelector('#mc-new-chat').disabled&&!document.querySelector('#mc-clear-evidence').disabled&&!document.querySelector('#mc-delete-chat').disabled&&!document.querySelector('#mc-remember-evidence').disabled&&!document.querySelector('#mc-run').disabled&&document.querySelector('#mc-stop').disabled&&document.querySelector('#mc-run-state').textContent.includes('rejected'));
    document.querySelector('#mission-control').removeEventListener('residual:mission-rejected',onIncomplete);
+
+   const cliMid='m-'+'d'.repeat(32),cliBundle=bundleFor('SETTLED CLI REPLAY ACCEPTED BUILD'),cliChain=await makeChain(cliMid,'SETTLED CLI REPLAY EVIDENCE',cliBundle);
+   emit({kind:'mission_started',mission_id:cliMid,data:{}});
+   check('genuinely new CLI mission IDs remain admissible after settled-ID fencing',document.querySelector('#mc-run-state').textContent.includes(`Running ${cliMid}`)&&noCoreAcceptance()&&localStorage.getItem(sk)===settledTranscript);
+   emit({kind:'mission_error',mission_id:cliMid,data:{}});
+   emit({kind:'mission_started',mission_id:cliMid,data:{}});for(const frame of cliChain.frames)emit(JSON.parse(frame));emit(completion(cliMid,cliChain.root,cliBundle,cliChain.result));await tick();
+   check('mission_error permanently fences duplicate starts and valid replay without duplicate world settlement',localStorage.getItem(sk)===settledTranscript&&noCoreAcceptance()&&noWrapperAcceptance(cliMid,cliBundle.summary)&&!document.querySelector('#mc-new-chat').disabled&&!document.querySelector('#mc-clear-evidence').disabled&&!document.querySelector('#mc-run').disabled&&document.querySelector('#mc-stop').disabled);
+
+   failNextHost=true;liveMid=await beginMission('Submission failure must fence its released request');failNextHost=false;
+   const failedTranscript=localStorage.getItem(sk),failedBundle=bundleFor('SUBMISSION FAILURE REPLAY ACCEPTED BUILD'),failedChain=await makeChain(liveMid,'SUBMISSION FAILURE REPLAY EVIDENCE',failedBundle);
+   emit({kind:'mission_started',mission_id:liveMid,data:{}});for(const frame of failedChain.frames)emit(JSON.parse(frame));emit(completion(liveMid,failedChain.root,failedBundle,failedChain.result));await tick();
+   check('submission failure fences late duplicate start and replay after wrapper release',localStorage.getItem(sk)===failedTranscript&&JSON.parse(failedTranscript).turns.filter(turn=>turn.mission_id===liveMid).length===1&&noCoreAcceptance()&&noWrapperAcceptance(liveMid,failedBundle.summary)&&!document.querySelector('#mc-new-chat').disabled&&!document.querySelector('#mc-clear-evidence').disabled&&!document.querySelector('#mc-delete-chat').disabled&&!document.querySelector('#mc-remember-evidence').disabled&&!document.querySelector('#mc-run').disabled&&document.querySelector('#mc-stop').disabled);
 
    deferHost=true;liveMid=await beginMission('Valid completion uses the same proof');const accepted=bundleFor('VERIFIED ACCEPTED BUILD'),acceptedChain=await makeChain(liveMid,'VERIFIED EVIDENCE',accepted);for(const frame of acceptedChain.frames)emit(JSON.parse(frame));
    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
@@ -213,6 +233,9 @@ const root=path.resolve(__dirname,'..');
    const downloaded=JSON.parse(await downloadBlob.text());
    check('download contains only the exact verified result and proof frames',downloaded.summary.result.values.build.summary===accepted.summary&&downloaded.summary.result.trace_root===acceptedChain.root&&downloaded.projection_frames.length===2&&downloaded.projection_frames.every((frame,index)=>frame===acceptedChain.frames[index]));
    check('download terminal event carries the verified result digest',downloaded.events.length===2&&downloaded.events[0].kind==='run_started'&&downloaded.events[1].kind==='run_finished'&&downloaded.events[1].data.result_sha256===acceptedChain.resultSha256);
+   const acceptedTranscript=localStorage.getItem(sk),acceptedEvidence=localStorage.getItem(ek),acceptedRunState=document.querySelector('#mc-run-state').textContent,replayedAccepted=bundleFor('REPLAY AFTER ACCEPTED BUILD'),replayedAcceptedChain=await makeChain(liveMid,'REPLAY AFTER ACCEPTED EVIDENCE',replayedAccepted);
+   emit({kind:'mission_started',mission_id:liveMid,data:{}});for(const frame of replayedAcceptedChain.frames)emit(JSON.parse(frame));emit(completion(liveMid,replayedAcceptedChain.root,replayedAccepted,replayedAcceptedChain.result));await tick();
+   check('accepted completion permanently fences duplicate starts and valid replay exactly once',localStorage.getItem(sk)===acceptedTranscript&&localStorage.getItem(ek)===acceptedEvidence&&document.querySelector('#mc-answer').textContent===accepted.summary&&document.querySelector('#mc-run-state').textContent===acceptedRunState&&!document.querySelector('#mc-chat').textContent.includes(replayedAccepted.summary)&&!document.querySelector('#mc-new-chat').disabled&&!document.querySelector('#mc-clear-evidence').disabled&&!document.querySelector('#mc-run').disabled&&document.querySelector('#mc-stop').disabled);
    ui.destroy();
    const {mountMissionControl:mountCore}=await import('/demo/vm/mission-control.js');
    let coreUi=mountCore({ready:()=>true,focus(){},run(){},mailbox(){}});
@@ -222,6 +245,8 @@ const root=path.resolve(__dirname,'..');
    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
    emitCore(completion(fencedMid,fencedChain.root,fenced,fencedChain.result));coreUi.clearEvidence();finishDigest();subtle.digest=originalDigest;await tick();
    check('clear generation fences delayed proof from repainting accepted presentation',noCoreAcceptance()&&document.querySelector('#mc-events').textContent===''&&!document.querySelector('#mc-chat').textContent.includes(fenced.summary));
+   emitCore({kind:'mission_started',mission_id:fencedMid,data:{}});for(const frame of fencedChain.frames)emitCore(JSON.parse(frame));emitCore(completion(fencedMid,fencedChain.root,fenced,fencedChain.result));await tick();
+   check('Clear also fences duplicate starts and valid replay after generation invalidation',noCoreAcceptance()&&document.querySelector('#mc-events').textContent===''&&!document.querySelector('#mc-chat').textContent.includes(fenced.summary));
    coreUi.destroy();
    let resolveCleanupRun,cleanupRejections=0;
    const cleanupUi=mountCore({ready:()=>true,focus(){},run(){return new Promise(resolve=>{resolveCleanupRun=resolve})},mailbox(){}});
@@ -234,6 +259,6 @@ const root=path.resolve(__dirname,'..');
    check('destroy generation fences normal host incomplete rejection after teardown',cleanupRejections===0&&!cleanupUi.element.isConnected);
    return checks;
   });
-  assert.equal(result.length,81);console.log(JSON.stringify({passed:result.length,checks:result}));
+  assert.equal(result.length,88);console.log(JSON.stringify({passed:result.length,checks:result}));
  }finally{if(browser)await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
