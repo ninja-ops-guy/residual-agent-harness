@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -17,6 +18,8 @@ from .version import current_version
 PACKAGE = "residual-agent-harness"
 REPOSITORY = "https://github.com/ninja-ops-guy/residual-agent-harness.git"
 DEFAULT_BRANCH = "main"
+COMMAND_TIMEOUT_S = 120
+_HEX_COMMIT = frozenset("0123456789abcdef")
 
 
 @dataclass(frozen=True)
@@ -28,7 +31,8 @@ class Installation:
     vcs_commit: str | None = None
 
 
-def _run(argv: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run(argv: list[str], *, cwd: Path | None = None, check: bool = True,
+         timeout: int = COMMAND_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             argv,
@@ -37,12 +41,29 @@ def _run(argv: list[str], *, cwd: Path | None = None, check: bool = True) -> sub
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=check,
+            timeout=timeout,
         )
-    except (OSError, subprocess.CalledProcessError) as exc:
-        detail = ""
-        if isinstance(exc, subprocess.CalledProcessError):
-            detail = (exc.stderr or exc.stdout or "").strip()
-        raise ContractError(f"maintenance command failed: {detail[:240] or argv[0]}") from None
+    except subprocess.TimeoutExpired:
+        raise ContractError(f"maintenance command timed out: {argv[0]}") from None
+    except subprocess.CalledProcessError as exc:
+        # Subprocess output may contain credentials or local paths. Never promote
+        # raw stderr/stdout into a user-facing diagnostic or release receipt.
+        raise ContractError(
+            f"maintenance command failed: {argv[0]} exited with status {exc.returncode}"
+        ) from None
+    except OSError:
+        raise ContractError(f"maintenance command unavailable: {argv[0]}") from None
+
+
+def _is_residual_repo(candidate: Path) -> bool:
+    try:
+        if not (candidate / ".git").exists() or not (candidate / "residual" / "__init__.py").is_file():
+            return False
+        with (candidate / "pyproject.toml").open("rb") as stream:
+            project = tomllib.load(stream).get("project", {})
+        return project.get("name") == PACKAGE
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
 
 
 def _repo_from_path(path: Path) -> Path | None:
@@ -50,7 +71,7 @@ def _repo_from_path(path: Path) -> Path | None:
     if current.is_file():
         current = current.parent
     for candidate in (current, *current.parents):
-        if (candidate / ".git").exists() and (candidate / "pyproject.toml").exists():
+        if _is_residual_repo(candidate):
             return candidate
     return None
 
@@ -97,6 +118,10 @@ def inspect_installation() -> Installation:
     return Installation(method, str(package_path), str(repo) if repo else None, editable, commit)
 
 
+def _is_commit(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 40 and not set(value) - _HEX_COMMIT
+
+
 def _git(repo: Path, *args: str, check: bool = True) -> str:
     return _run(["git", "-C", str(repo), *args], check=check).stdout.strip()
 
@@ -139,10 +164,21 @@ def doctor_report() -> dict:
     if install.method in {"editable", "source-checkout"}:
         if not repo:
             blockers.append("source_repo_not_resolved")
-        elif facts["working_tree_clean"] is False:
-            blockers.append("source_worktree_dirty")
-        elif facts["source_branch"] not in {DEFAULT_BRANCH, None}:
-            blockers.append("source_not_on_main")
+        else:
+            if not _is_commit(facts["source_head"]):
+                blockers.append("source_head_unknown")
+            if facts["working_tree_clean"] is False:
+                blockers.append("source_worktree_dirty")
+            elif facts["working_tree_clean"] is not True:
+                blockers.append("source_worktree_unknown")
+            if facts["source_branch"] is None:
+                blockers.append("source_branch_unknown")
+            elif facts["source_branch"] != DEFAULT_BRANCH:
+                blockers.append("source_not_on_main")
+            if not isinstance(facts["origin"], str) or not facts["origin"].strip():
+                blockers.append("source_origin_unknown")
+    elif not _is_commit(install.vcs_commit):
+        blockers.append("installed_commit_unknown")
 
     return {
         "residual_version": current_version(),
@@ -202,11 +238,20 @@ def _target_ref(version: str | None) -> tuple[str, str]:
 def _remote_target(remote: str, ref: str) -> str:
     if not shutil.which("git"):
         raise ContractError("git is required for update checks")
-    proc = _run(["git", "ls-remote", "--exit-code", remote, ref])
-    line = next((line for line in proc.stdout.splitlines() if line.strip()), "")
-    if not line:
-        raise ContractError("requested update target was not found")
-    return line.split()[0]
+    peeled = ref + "^{}"
+    proc = _run(["git", "ls-remote", "--exit-code", remote, ref, peeled])
+    rows = {}
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split()
+        if len(fields) != 2 or fields[1] not in {ref, peeled} or fields[1] in rows:
+            raise ContractError("update target response was ambiguous")
+        rows[fields[1]] = fields[0]
+    target = rows.get(peeled, rows.get(ref))
+    if not _is_commit(target):
+        raise ContractError("requested update target was not a resolved commit")
+    return target
 
 
 def update_status(*, version: str | None = None) -> dict:
@@ -263,8 +308,10 @@ def perform_update(*, version: str | None = None) -> dict:
         if version is not None:
             raise ContractError("version-pinned update is not supported for a live source checkout; use a clean release checkout")
 
-        _run(["git", "-C", str(repo), "fetch", "--quiet", remote, DEFAULT_BRANCH])
-        _run(["git", "-C", str(repo), "merge", "--ff-only", "FETCH_HEAD"])
+        # Fetch and merge the already-resolved immutable object, not a mutable
+        # branch name or a FETCH_HEAD that a moved ref could redefine.
+        _run(["git", "-C", str(repo), "fetch", "--quiet", remote, target])
+        _run(["git", "-C", str(repo), "merge", "--ff-only", target])
         after = _git(repo, "rev-parse", "HEAD")
         if after != target:
             raise ContractError("updated source does not match the resolved remote target")
@@ -282,29 +329,44 @@ def perform_update(*, version: str | None = None) -> dict:
             "message": "Source updated with fast-forward-only semantics. RESIDUAL state was not modified.",
         }
 
-    spec = f"git+{REPOSITORY}@{target_name}"
+    target = _remote_target(REPOSITORY, ref)
+    spec = f"git+{REPOSITORY}@{target}"
     before = current_version()
+    # Keep declared dependency resolution enabled; --no-deps can leave a new
+    # package running against missing or incompatible runtime dependencies.
     _run([
         sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-        "--force-reinstall", "--no-deps", spec,
+        "--force-reinstall", spec,
     ])
     check = _run([
         sys.executable, "-c",
-        "from importlib.metadata import version; print(version('residual-agent-harness'))",
+        "import json; from importlib.metadata import distribution; "
+        "d=distribution('residual-agent-harness'); u=json.loads(d.read_text('direct_url.json')); "
+        "print(json.dumps({'version': d.version, 'commit': u['vcs_info']['commit_id']}))",
     ])
+    try:
+        identity = json.loads(check.stdout)
+        installed_commit = identity["commit"]
+        installed_version = identity["version"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        raise ContractError("updated package identity could not be verified") from None
+    if installed_commit != target or not isinstance(installed_version, str) or not installed_version:
+        raise ContractError("updated package does not match the resolved remote target")
     return {
         "updated": True,
         "install_method": install.method,
         "from_version": before,
-        "to_version": check.stdout.strip(),
+        "to_version": installed_version,
+        "to_revision": installed_commit,
         "target": target_name,
+        "target_revision": target,
         "state_directory": str(Path(os.environ.get("RESIDUAL_DATA", str(Path.home() / ".residual" / "station"))).expanduser()),
-        "message": "Package updated. RESIDUAL state was not modified.",
+        "message": "Package updated and installed commit verified. RESIDUAL state was not modified.",
     }
 
 
 def format_update(result: dict) -> str:
-    if "target_revision" in result:
+    if "update_available" in result:
         availability = result["update_available"]
         status = "unknown" if availability is None else "yes" if availability else "no"
         return "\n".join([
