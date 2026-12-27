@@ -28,7 +28,7 @@ const LEDGER_EXPLAIN={
   provider_failed:['Provider call failed','The provider/transport ended before a usable candidate was accepted.','Use the safe failure code and embedded provider status to choose the next action.'],
   call_completed:['Provider response returned','A bounded provider response arrived and was hash-recorded.','RESIDUAL must still parse the worker protocol and verify any candidate.'],
   verification:['Verifier checked candidate','A declared verifier evaluated the candidate against the obligation contract.','PASS can advance; FAIL/UNKNOWN remains unaccepted.'],
-  counterexample:['Candidate rejected','The verifier produced a counterexample/rejection that can drive a bounded retry.','Rejection is not hidden.'],
+  counterexample:['Candidate rejected','RESIDUAL recorded why the current candidate could not be accepted.','The reason may guide a bounded retry; rejection is not hidden.'],
   obligation_accepted:['Obligation accepted','A candidate passed its declared mechanical verifier and received an acceptance receipt.','This proves the contract pass—not general semantic/code correctness.'],
   station_receipt_issued:['Receipt issued','A receipt bound the accepted value to verifier identity and upstream evidence.','The receipt is inspectable in Evidence.'],
   run_finished:['Run finalized','The Harness recorded a terminal result and trace root.','Mission Control will only call a build successful if an accepted artifact bundle is actually present.']
