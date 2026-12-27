@@ -160,8 +160,8 @@ function describeEvidence(event) {
     case 'call_completed': return { title: 'Model response received', body: `${Math.round(d.elapsed_ms || 0)} ms · finish=${d.finish_reason} · tokens ${d.usage?.input_tokens ?? '?'} in / ${d.usage?.output_tokens ?? '?'} out · response ${EV_SHORT(d.response_sha256)}` };
     case 'verification': return { title: d.status === 'pass' ? 'Verifier · PASS' : `Verifier · ${String(d.status || '').toUpperCase()}`, tone: d.status === 'pass' ? 'pass' : 'fail', body: `obligation ${d.obligation_id} · code ${d.code}` };
     case 'counterexample': return { title: 'Candidate rejected', tone: 'fail', body: `obligation ${d.obligation_id} · ${d.code}` };
-    case 'obligation_accepted': return { title: 'Obligation accepted', tone: 'pass', body: `task ${d.obligation_id} · source ${d.source} · value ${EV_SHORT(d.receipt?.value_sha256)}` };
-    case 'station_receipt_issued': return { title: 'Receipt issued', body: `receipt ${d.obligation_id} · receipt ${EV_SHORT(d.receipt?.receipt_hash)}` };
+    case 'obligation_accepted': return { title: 'Obligation accepted', tone: 'pass', body: `${d.obligation_id} · source ${d.source} · value ${EV_SHORT(d.receipt?.value_sha256)}` };
+    case 'station_receipt_issued': return { title: 'Receipt issued', body: `${d.obligation_id} · receipt ${EV_SHORT(d.receipt?.receipt_hash)}` };
     case 'provider_failed': return { title: 'Provider call failed', tone: 'fail', body: `role ${d.role} · ${d.code}` };
     case 'budget_blocked': return { title: 'Dispatch blocked by budget', tone: 'fail', body: `role ${d.role} · request ${d.request_bytes} bytes` };
     case 'evidence_requested': return { title: 'Worker requested evidence', body: `${d.artifact_id} lines ${d.start_line}\u2013${d.end_line}` };
