@@ -38,6 +38,14 @@ exit 99
 
 
 class SetupSourceDirectoryTests(unittest.TestCase):
+    def test_head_tree_preserves_executable_setup_mode(self):
+        result = subprocess.run(
+            ["git", "ls-tree", "HEAD", "--", "setup.sh"],
+            cwd=ROOT, capture_output=True, text=True, check=True, timeout=10,
+        )
+        self.assertTrue(result.stdout, "HEAD does not contain setup.sh")
+        self.assertEqual(result.stdout.split()[0], "100755", result.stdout)
+
     def _check_install_target(self, *, relative=False, from_source=False, cdpath=False):
         with tempfile.TemporaryDirectory(prefix="residual setup source ") as temp:
             root = Path(temp).resolve()

@@ -5,37 +5,144 @@ const root=path.resolve(__dirname,'..');
 (async()=>{
  const server=http.createServer((req,res)=>{if(req.url==='/'){res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>Retention test</title>');return}const file=path.resolve(root,'.'+req.url.split('?')[0]);if(!file.startsWith(root+path.sep)){res.writeHead(403).end();return}try{res.setHeader('Content-Type','text/javascript');res.end(fs.readFileSync(file))}catch{res.writeHead(404).end()}});
  await new Promise(r=>server.listen(0,'127.0.0.1',r));let browser;
- try{browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_EXECUTABLE_PATH||undefined,args:['--no-sandbox']});const page=await browser.newPage();await page.goto(`http://127.0.0.1:${server.address().port}`);
- const result=await page.evaluate(async()=>{
-  const {mountMissionControl,storeEvidence,clearLocalConversation}=await import('/demo/vm/mission-control-world.js');
-  const id='c-'+'a'.repeat(32),mid='m-'+'b'.repeat(32),ek='residual.chat.evidence.v1.'+id,sk='residual.chat.session.v2.'+id;
-  const committed=JSON.stringify({data:{goal:'PRIVATE_MARKER'},kind:'run_started',previous:'0'.repeat(64),seq:0,time_ns:1});
-  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(committed));
-  const root=[...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('');
-  const event=committed.replace(',"time_ns":',`,"sha256":"${root}","time_ns":`);
-  const frame=JSON.stringify({kind:'evidence',mission_id:mid,data:JSON.parse(event)});
-  const nullFrame=JSON.stringify({kind:'evidence',mission_id:mid,data:null});
-  const payload=()=>({mission_id:mid,frames:[frame],trace_root:root,truncated:false});
-  const checks=[];const check=(name,condition)=>{if(!condition)throw Error(name);checks.push(name)};
-  check('persist',storeEvidence(id,payload()));check('exact frame roundtrip',JSON.parse(localStorage.getItem(ek)).frames[0]===frame);
-  localStorage.setItem('residual.chat.current.v2',id);localStorage.setItem(sk,JSON.stringify({version:2,id,turns:[],revision:0}));localStorage.setItem('residual.chat.index.v2',JSON.stringify([{id,title:'test'}]));
-  let ui=mountMissionControl({ready:()=>true,focus(){},run(){},mailbox(){}});
-  check('restoration renders retained content',document.querySelector('#mc-events').textContent.includes('PRIVATE_MARKER'));
-  check('separate consent defaults off',!document.querySelector('#mc-remember-evidence').checked);
-  document.querySelector('#mc-clear-evidence').click();await new Promise(r=>setTimeout(r,20));
-  check('clear removes storage and rendered evidence',!localStorage.getItem(ek)&&document.querySelector('#mc-events').textContent==='');
-  check('clear preserves transcript',!!localStorage.getItem(sk));
-  check('bounded truncation',storeEvidence(id,{...payload(),frames:[frame,'x'.repeat(300000)]})&&localStorage.getItem(ek).length<=300000&&JSON.parse(localStorage.getItem(ek)).truncated);
-  const original=Storage.prototype.setItem;Storage.prototype.setItem=function(){throw Error('quota')};check('quota failure reported',!storeEvidence(id,payload()));check('quota removes stale projection',!localStorage.getItem(ek));Storage.prototype.setItem=original;
-  const remove=Storage.prototype.removeItem;Storage.prototype.removeItem=function(){throw Error('denied')};check('deletion failure reported',!clearLocalConversation(id));Storage.prototype.removeItem=remove;
-  storeEvidence(id,payload());document.querySelector('#mc-delete-chat').click();check('conversation delete removes both keys',!localStorage.getItem(ek)&&!localStorage.getItem(sk));check('deleted chat absent from history',!localStorage.getItem('residual.chat.index.v2').includes(id));
-  storeEvidence(id,{...payload(),frames:[frame,nullFrame]});localStorage.setItem('residual.chat.current.v2',id);ui.destroy();ui=mountMissionControl({ready:()=>true,focus(){},run(){},mailbox(){}});await new Promise(r=>setTimeout(r,20));
-  check('malformed restored event reports failed verification',document.querySelector('#mc-events .mc-ev-chain')?.textContent.includes('could not be re-verified'));
-  const emit=value=>{const decoded=JSON.stringify(value),encoded=btoa(decoded).replaceAll('+','-').replaceAll('/','_');ui.onOutput('\x1b]777;RESIDUAL;'+encoded+'\x07')};
-  emit({kind:'mission_started',mission_id:mid,data:{}});
-  emit({kind:'mission_finished',mission_id:mid,data:{verification:{result_bound:true,root:null},result:{trace_root:null,values:{inventory:{}}},execution:'audit',status:'inconclusive',output:'/runs/missing-root',source_paths:{}}});
-  check('live completion rejects missing trace root',document.querySelector('#mc-result').hidden&&document.querySelector('#mc-run-state').textContent.includes('missing its trace binding'));
-  ui.destroy();return checks;
- });assert.equal(result.length,14);console.log(JSON.stringify({passed:result.length,checks:result}));
+ try{
+  browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_EXECUTABLE_PATH||undefined,args:['--no-sandbox']});
+  const page=await browser.newPage();await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const result=await page.evaluate(async()=>{
+   const {mountMissionControl,storeEvidence,clearLocalConversation}=await import('/demo/vm/mission-control-world.js');
+   const id='c-'+'a'.repeat(32),mid='m-'+'b'.repeat(32),ek='residual.chat.evidence.v1.'+id,sk='residual.chat.session.v2.'+id;
+   const checks=[];const check=(name,condition)=>{if(!condition)throw Error(name);checks.push(name)};
+   const tick=()=>new Promise(r=>setTimeout(r,30));
+   async function makeChain(missionId,goal='PRIVATE_MARKER'){
+    const committed=JSON.stringify({data:{goal},kind:'run_started',previous:'0'.repeat(64),seq:0,time_ns:1});
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(committed));
+    const root=[...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('');
+    const event=committed.replace(',"time_ns":',`,"sha256":"${root}","time_ns":`);
+    const frame=JSON.stringify({data:JSON.parse(event),kind:'evidence',mission_id:missionId});
+    return {frame,root,event:JSON.parse(event)};
+   }
+   const chain=await makeChain(mid),frame=chain.frame,root=chain.root;
+   const nullFrame=JSON.stringify({data:null,kind:'evidence',mission_id:mid});
+   const payload=()=>({mission_id:mid,frames:[frame],trace_root:root,truncated:false});
+   check('persist',storeEvidence(id,payload()));check('exact frame roundtrip',JSON.parse(localStorage.getItem(ek)).frames[0]===frame);
+   localStorage.setItem('residual.chat.current.v2',id);localStorage.setItem(sk,JSON.stringify({version:2,id,turns:[],revision:0}));localStorage.setItem('residual.chat.index.v2',JSON.stringify([{id,title:'test'}]));
+   let deferHost=false,hostRunResolve;
+   const mount=()=>mountMissionControl({ready:()=>true,focus(){},run(){if(deferHost)return new Promise(resolve=>{hostRunResolve=resolve})},mailbox(){}});
+   let ui=mount();
+   check('restoration renders retained content',document.querySelector('#mc-events').textContent.includes('PRIVATE_MARKER'));
+   check('separate consent defaults off',!document.querySelector('#mc-remember-evidence').checked);
+   document.querySelector('#mc-clear-evidence').click();await tick();
+   check('clear removes storage and rendered evidence',!localStorage.getItem(ek)&&document.querySelector('#mc-events').textContent==='');
+   check('clear preserves transcript',!!localStorage.getItem(sk));
+   check('bounded truncation',storeEvidence(id,{...payload(),frames:[frame,'x'.repeat(300000)]})&&localStorage.getItem(ek).length<=300000&&JSON.parse(localStorage.getItem(ek)).truncated);
+   const original=Storage.prototype.setItem;Storage.prototype.setItem=function(){throw Error('quota')};check('quota failure reported',!storeEvidence(id,payload()));check('quota removes stale projection',!localStorage.getItem(ek));Storage.prototype.setItem=original;
+   const remove=Storage.prototype.removeItem;Storage.prototype.removeItem=function(){throw Error('denied')};check('deletion failure reported',!clearLocalConversation(id));Storage.prototype.removeItem=remove;
+   storeEvidence(id,payload());document.querySelector('#mc-delete-chat').click();check('conversation delete removes both keys',!localStorage.getItem(ek)&&!localStorage.getItem(sk));check('deleted chat absent from history',!localStorage.getItem('residual.chat.index.v2').includes(id));
+   check('null outer frame uses canonical exact ordering',nullFrame===`{"data":null,"kind":"evidence","mission_id":"${mid}"}`);
+   async function restore(projection,direct=false){
+    if(direct)localStorage.setItem(ek,JSON.stringify(projection));else if(!storeEvidence(id,projection))throw Error('test projection was not stored');
+    localStorage.setItem('residual.chat.current.v2',id);ui.destroy();ui=mount();await tick();
+   }
+   const verdict=()=>document.querySelector('#mc-events .mc-ev-chain')?.textContent||'';
+   const failed=()=>/could not (?:be )?re-verif/.test(verdict());
+   await restore({...payload(),frames:[frame,nullFrame]});
+   check('malformed restored event reports failed verification',failed());
+   await restore({...payload(),frames:[nullFrame]});
+   check('all-malformed null restoration reports failed verification',failed());
+   check('all-malformed null restoration has zero renderable events',document.querySelector('#mc-count').textContent==='0');
+   const primitiveFrame=JSON.stringify({data:1,kind:'evidence',mission_id:mid});
+   await restore({...payload(),frames:[primitiveFrame]});check('primitive restored event reports failed verification',failed()&&document.querySelector('#mc-count').textContent==='0');
+   const arrayFrame=JSON.stringify({data:[],kind:'evidence',mission_id:mid});
+   await restore({...payload(),frames:[arrayFrame]});check('array restored event reports failed verification',failed()&&document.querySelector('#mc-count').textContent==='0');
+   await restore({...payload(),frames:['{"data":']});check('malformed JSON restoration reports failed verification',failed()&&document.querySelector('#mc-count').textContent==='0');
+   const skippedFrame=JSON.stringify({data:chain.event,kind:'not_evidence',mission_id:mid});
+   await restore({...payload(),frames:[skippedFrame]});check('all-skipped restoration reports failed verification',failed());
+   check('all-skipped restoration has zero renderable events',document.querySelector('#mc-count').textContent==='0');
+   await restore({...payload(),frames:[]},true);check('empty saved projection reports failed verification',failed()&&verdict().includes('no evidence events'));
+   await restore(payload());
+   check('valid complete restored chain matches recorded root',verdict().includes('Restored chain re-verified')&&verdict().includes('matches the recorded result root'));
+   check('valid complete restored chain remains renderable',document.querySelector('#mc-count').textContent==='1'&&document.querySelector('#mc-events').textContent.includes('PRIVATE_MARKER'));
+   await restore({...payload(),trace_root:null});check('complete missing root reports failed verification',failed()&&verdict().includes('valid lowercase trace_root'));
+   await restore({...payload(),trace_root:root.toUpperCase()});check('complete uppercase root reports failed verification',failed()&&verdict().includes('valid lowercase trace_root'));
+   await restore({...payload(),trace_root:'0'.repeat(64)});check('complete mismatched root reports failed verification',failed()&&verdict().includes('chain head differs'));
+   await restore({...payload(),trace_root:null,truncated:true});
+   check('valid truncated prefix succeeds without a root',verdict().includes('Restored chain re-verified'));
+   check('truncated prefix retains authoritative complete-trace caveat',verdict().includes('projection truncated for storage')&&verdict().includes('guest trace.jsonl holds the complete chain'));
+
+   localStorage.removeItem(ek);
+   async function beginMission(prompt){
+    document.querySelector('#mc-mode').value='audit';document.querySelector('#mc-mode').dispatchEvent(new Event('change'));document.querySelector('#mc-prompt').value=prompt;document.querySelector('#mc-form').requestSubmit();await tick();
+    const session=JSON.parse(localStorage.getItem(sk));const missionId=session.turns.filter(turn=>turn.role==='user').at(-1).mission_id;
+    emit({kind:'mission_started',mission_id:missionId,data:{}});return missionId;
+   }
+   const emit=value=>{const decoded=JSON.stringify(value),encoded=btoa(decoded).replaceAll('+','-').replaceAll('/','_');ui.onOutput('\x1b]777;RESIDUAL;'+encoded+'\x07')};
+   const bundleFor=summary=>({summary,files:[{path:'index.html',content:`<h1>${summary}</h1>`}]});
+   const completion=(missionId,traceRoot,bundle)=>({kind:'mission_finished',mission_id:missionId,data:{verification:{result_bound:true,root:traceRoot},result:{success:true,trace_root:traceRoot,values:{build:bundle},unresolved:{}},execution:'generated_artifacts',status:'passed',output:`/runs/${missionId}`,source_paths:{}}});
+   const noCoreAcceptance=()=>document.querySelector('#mc-result').hidden&&document.querySelector('#mc-artifacts').hidden&&!document.querySelector('#mc-inline-preview');
+   const noWrapperAcceptance=(missionId,marker)=>{
+    const saved=JSON.parse(localStorage.getItem(sk));
+    return !document.querySelector('#mc-chat').textContent.includes('Artifact bundle ready')&&!document.querySelector('#mc-chat').textContent.includes(marker)&&!saved.turns.some(turn=>turn.text.includes(marker))&&saved.continueFrom!==missionId&&saved.lastBuildMission!==missionId&&!localStorage.getItem(ek);
+   };
+   let liveMid=await beginMission('Audit the repository');
+   const unbound=bundleFor('UNBOUND ACCEPTED BUILD');
+   emit({kind:'mission_finished',mission_id:liveMid,data:{verification:{result_bound:true,root:null},result:{success:true,trace_root:null,values:{build:unbound},unresolved:{}},execution:'generated_artifacts',status:'passed',output:'/runs/missing-root',source_paths:{}}});
+   check('core rejects missing live trace root',document.querySelector('#mc-result').hidden&&document.querySelector('#mc-run-state').textContent.includes('missing its trace binding'));
+   check('engineer wrapper rejects unbound accepted build',!document.querySelector('#mc-chat').textContent.includes('Artifact bundle ready')&&document.querySelector('#mc-chat').textContent.includes('Mission binding rejected'));
+   check('world wrapper does not persist unbound accepted build',!localStorage.getItem(sk).includes('UNBOUND ACCEPTED BUILD')&&!localStorage.getItem(sk).includes('"continueFrom":"'+liveMid+'"'));
+
+   document.querySelector('#mc-remember-evidence').checked=true;
+   liveMid=await beginMission('Chainless completion must wait');
+   const chainless=bundleFor('CHAINLESS ACCEPTED BUILD');emit(completion(liveMid,'0'.repeat(64),chainless));
+   check('chainless completion renders no core acceptance while proof is pending',noCoreAcceptance());
+   check('chainless completion gives wrappers no acceptance or persistence while pending',noWrapperAcceptance(liveMid,chainless.summary));
+   await tick();check('chainless completion gets explicit no-evidence rejection',failed()&&document.querySelector('#mc-run-state').textContent.includes('rejected'));
+   check('chainless completion never renders or persists accepted build',noCoreAcceptance()&&noWrapperAcceptance(liveMid,chainless.summary));
+
+   liveMid=await beginMission('Tampered completion must wait');const tamperedChain=await makeChain(liveMid,'ORIGINAL EVIDENCE');
+   const tamperedOuter=JSON.parse(tamperedChain.frame);tamperedOuter.data.data.goal='TAMPERED EVIDENCE';
+   const tamperedFrame=JSON.stringify({data:tamperedOuter.data,kind:'evidence',mission_id:liveMid});emit(JSON.parse(tamperedFrame));
+   const subtle=crypto.subtle,originalDigest=subtle.digest;let finishDigest;
+   subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
+   const tampered=bundleFor('TAMPERED ACCEPTED BUILD');emit(completion(liveMid,tamperedChain.root,tampered));
+   check('tampered completion renders no core acceptance while digest request is pending',noCoreAcceptance());
+   check('tampered completion gives wrappers no acceptance or persistence while digest is pending',noWrapperAcceptance(liveMid,tampered.summary));
+   finishDigest();subtle.digest=originalDigest;await tick();
+   check('tampered completion gets explicit digest-mismatch rejection',failed()&&verdict().includes('digest mismatch'));
+   check('tampered completion never renders or persists accepted build',noCoreAcceptance()&&noWrapperAcceptance(liveMid,tampered.summary));
+
+   liveMid=await beginMission('Verifier exception must wait');const exceptionChain=await makeChain(liveMid,'EXCEPTION EVIDENCE');emit(JSON.parse(exceptionChain.frame));
+   let failDigest;subtle.digest=()=>new Promise((resolve,reject)=>{failDigest=()=>reject(Error('synthetic verifier failure'))});
+   const exceptional=bundleFor('EXCEPTION ACCEPTED BUILD');emit(completion(liveMid,exceptionChain.root,exceptional));
+   check('exception completion renders no core acceptance while digest request is pending',noCoreAcceptance());
+   check('exception completion gives wrappers no acceptance or persistence while digest is pending',noWrapperAcceptance(liveMid,exceptional.summary));
+   failDigest();subtle.digest=originalDigest;await tick();
+   check('verifier exception gets explicit rejection',failed()&&verdict().includes('browser verifier exception'));
+   check('verifier exception never renders or persists accepted build',noCoreAcceptance()&&noWrapperAcceptance(liveMid,exceptional.summary));
+
+   deferHost=true;liveMid=await beginMission('Valid completion uses the same proof');const acceptedChain=await makeChain(liveMid,'VERIFIED EVIDENCE');emit(JSON.parse(acceptedChain.frame));
+   subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
+   const accepted=bundleFor('VERIFIED ACCEPTED BUILD');emit(completion(liveMid,acceptedChain.root,accepted));
+   check('valid completion renders no core acceptance before its digest resolves',noCoreAcceptance());
+   check('valid completion gives wrappers no acceptance or persistence before proof',noWrapperAcceptance(liveMid,accepted.summary));
+   hostRunResolve();deferHost=false;await tick();
+   check('host request settlement does not release acceptance before proof',noCoreAcceptance()&&noWrapperAcceptance(liveMid,accepted.summary));
+   finishDigest();subtle.digest=originalDigest;await tick();
+   check('valid completion renders core result artifacts and inline preview only after proof',!document.querySelector('#mc-result').hidden&&!document.querySelector('#mc-artifacts').hidden&&!!document.querySelector('#mc-inline-preview'));
+   check('engineer consumes core verified completion event',document.querySelector('#mc-chat').textContent.includes('Artifact bundle ready'));
+   const acceptedState=JSON.parse(localStorage.getItem(sk));check('world persists accepted build only after core proof',acceptedState.continueFrom===liveMid&&acceptedState.lastBuildMission===liveMid&&acceptedState.lastBundle.summary===accepted.summary);
+   const savedEvidence=JSON.parse(localStorage.getItem(ek));check('world persists evidence only after core proof',savedEvidence.mission_id===liveMid&&savedEvidence.trace_root===acceptedChain.root&&savedEvidence.frames.length===1);
+   check('accepted live completion keeps authoritative guest trace caveat',verdict().includes('guest trace.jsonl and verify-trace remain authoritative'));
+   ui.destroy();
+   const {mountMissionControl:mountCore}=await import('/demo/vm/mission-control.js');
+   let coreUi=mountCore({ready:()=>true,focus(){},run(){},mailbox(){}});
+   const fencedMid='m-'+'c'.repeat(32),fencedChain=await makeChain(fencedMid,'FENCED EVIDENCE');
+   const emitCore=value=>{const decoded=JSON.stringify(value),encoded=btoa(decoded).replaceAll('+','-').replaceAll('/','_');coreUi.onOutput('\x1b]777;RESIDUAL;'+encoded+'\x07')};
+   emitCore({kind:'mission_started',mission_id:fencedMid,data:{}});emitCore(JSON.parse(fencedChain.frame));
+   subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
+   const fenced=bundleFor('FENCED ACCEPTED BUILD');emitCore(completion(fencedMid,fencedChain.root,fenced));coreUi.clearEvidence();finishDigest();subtle.digest=originalDigest;await tick();
+   check('clear generation fences delayed proof from repainting accepted presentation',noCoreAcceptance()&&document.querySelector('#mc-events').textContent===''&&!document.querySelector('#mc-chat').textContent.includes(fenced.summary));
+   coreUi.destroy();return checks;
+  });
+  assert.equal(result.length,53);console.log(JSON.stringify({passed:result.length,checks:result}));
  }finally{if(browser)await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
