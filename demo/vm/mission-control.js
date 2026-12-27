@@ -160,7 +160,7 @@ function describeEvidence(event) {
     case 'call_completed': return { title: 'Model response received', body: `${Math.round(d.elapsed_ms || 0)} ms · finish=${d.finish_reason} · tokens ${d.usage?.input_tokens ?? '?'} in / ${d.usage?.output_tokens ?? '?'} out · response ${EV_SHORT(d.response_sha256)}` };
     case 'verification': return { title: d.status === 'pass' ? 'Verifier · PASS' : `Verifier · ${String(d.status || '').toUpperCase()}`, tone: d.status === 'pass' ? 'pass' : 'fail', body: `obligation ${d.obligation_id} · code ${d.code}` };
     case 'counterexample': return { title: 'Candidate rejected', tone: 'fail', body: `obligation ${d.obligation_id} · ${d.code}` };
-    case 'obligation_accepted': return { title: 'Obligation accepted', tone: 'pass', body: `obligation ${d.obligation_id} · source ${d.source} · value ${EV_SHORT(d.receipt?.value_sha256)}` };
+    case 'obligation_accepted': return { title: 'Obligation accepted', tone: 'pass', body: `${d.obligation_id} · source ${d.source} · value ${EV_SHORT(d.receipt?.value_sha256)}` };
     case 'station_receipt_issued': return { title: 'Receipt issued', body: `${d.obligation_id} · receipt ${EV_SHORT(d.receipt?.receipt_hash)}` };
     case 'provider_failed': return { title: 'Provider call failed', tone: 'fail', body: `role ${d.role} · ${d.code}` };
     case 'budget_blocked': return { title: 'Dispatch blocked by budget', tone: 'fail', body: `role ${d.role} · request ${d.request_bytes} bytes` };
@@ -311,7 +311,7 @@ export function mountMissionControl(host) {
       $('path').textContent=`Guest files: ${data.output}/result.json · trace.jsonl · ${live?'answer.md (only if accepted)':'sources.json'}`;
       $('run-state').textContent=`${data.status.toUpperCase()} · ${data.output}`;
     }
-    $('json').textContent=JSON.stringify({metrics:data.result.metrics,receipts:data.result.receipts,verification:data.result.verification,unresolved:data.result.unresolved,generated_files:data.generated_files||[]},null,2);
+    $('json').textContent=JSON.stringify({metrics:data.result.metrics,receipts:data.result.receipts,verification:data.verification,unresolved:data.result.unresolved,generated_files:data.generated_files||[]},null,2);
     const note=document.createElement('p'); note.className='mc-ev-chain';
     note.textContent=`Browser re-verified the projected trace chain: ${proof.count} events · head ${proof.head.slice(0,12)}… matches the bound result root ✓ · the guest trace.jsonl and verify-trace remain authoritative`;
     $('events').prepend(note);
