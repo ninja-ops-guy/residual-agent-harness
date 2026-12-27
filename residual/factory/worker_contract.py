@@ -210,7 +210,7 @@ class WorkerContract:
 class ContractViolation(WorkerContractError):
     def __init__(self, observation: dict[str, Any]):
         self.observation = json.loads(_canonical(observation))
-        super().__init__(f"worker contract violation: {observation['field']}")
+        super().__init__(f"worker contract violation: {self.observation['field']}")
 
 
 class AttemptGuard:
