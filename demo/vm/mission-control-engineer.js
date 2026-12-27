@@ -28,7 +28,7 @@ const LEDGER_EXPLAIN={
   provider_failed:['Provider call failed','The provider/transport ended before a usable candidate was accepted.','Use the safe failure code and embedded provider status to choose the next action.'],
   call_completed:['Provider response returned','A bounded provider response arrived and was hash-recorded.','RESIDUAL must still parse the worker protocol and verify any candidate.'],
   verification:['Verifier checked candidate','A declared verifier evaluated the candidate against the obligation contract.','PASS can advance; FAIL/UNKNOWN remains unaccepted.'],
-  counterexample:['Candidate rejected','RESIDUAL recorded why the current candidate could not be accepted.','The reason may guide a bounded retry; rejection is not hidden.'],
+  counterexample:['Candidate rejected','The verifier produced a counterexample/rejection that can drive a bounded retry.','Rejection is not hidden.'],
   obligation_accepted:['Obligation accepted','A candidate passed its declared mechanical verifier and received an acceptance receipt.','This proves the contract pass—not general semantic/code correctness.'],
   station_receipt_issued:['Receipt issued','A receipt bound the accepted value to verifier identity and upstream evidence.','The receipt is inspectable in Evidence.'],
   run_finished:['Run finalized','The Harness recorded a terminal result and trace root.','Mission Control will only call a build successful if an accepted artifact bundle is actually present.']
@@ -177,22 +177,28 @@ export function mountMissionControl(host){
       explain('Mission aborted without a verified result','The guest reported a terminal execution error before a result could be bound.','Inspect Terminal and retained failure evidence; no success is inferred.','mission_error');
       finishPipeline(false,'Mission aborted','The guest terminated before a trace-bound result could be accepted. Open Activity or Terminal for the failure path.');
     }
-    if(event.kind==='mission_finished'){
-      const data=event.data||{};
-      if(data.execution==='generated_artifacts'&&!acceptedBuild(data)){
-        const fail=firstFailure(data),message=`Build blocked — no artifact was accepted.\n\n${fail.title}\n\nWhy: ${fail.why}\nNext: ${fail.next}`;
-        replaceBubble(latestAssistant(chat),message);
-        const inline=root.querySelector('#mc-inline-preview');if(inline)inline.remove();
-        q('artifacts').hidden=true;q('preview').hidden=true;q('preview').replaceChildren();q('preview-status').textContent='No preview: RESIDUAL did not accept a build artifact.';
-        q('verdict').textContent=`BLOCKED · no accepted build artifact · ${fail.code}`;q('answer').textContent=message;q('run-state').textContent=`BLOCKED · ${fail.code} · inspect the explanation below and retained Evidence`;
-        explain('Build was not accepted',fail.why,fail.next,fail.code);
-        finishPipeline(false,'Build blocked',`${fail.code} · no artifact was accepted.`);
-      }else if(acceptedBuild(data)){
-        explain('Build artifact accepted','The generated bundle passed its declared mechanical contract and is trace-bound.','Interact with the sandboxed preview; code/semantic correctness remains UNKNOWN unless stronger behavioral verification is shown.','PASS');
-        finishPipeline(true,'Artifact bundle ready','Accepted files were persisted under the mission directory and the sandbox preview can now render them.');
-      }else if(data?.result?.success===false){const fail=firstFailure(data);explain('Mission finished unresolved',fail.why,fail.next,fail.code);finishPipeline(false,'Mission unresolved',`${fail.code} · no verified result was accepted.`)}
-      else finishPipeline(true,'Result trace-bound','The mission finalized with a retained result/trace binding.');
-    }
   }
-  return {onOutput(text){core.onOutput(text);parseFrames(text,handleFrame)},connectProvider:core.connectProvider,clearEvidence:core.clearEvidence,destroy(){stopPipelineTimer();core.destroy()}};
+  core.element.addEventListener('residual:mission-rejected',({detail})=>{
+    const invalid=detail.code==='invalid_trace_binding';
+    const title=invalid?'Mission binding rejected':'Mission evidence rejected';
+    explain(title,invalid?'The completion projection is missing a valid result trace root bound to verification.':'The projected evidence chain did not pass the same browser proof required by Mission Control.','Do not accept, render, or restore this result; inspect the retained guest trace.',invalid?'invalid_trace_binding':detail.code);
+    finishPipeline(false,title,detail.reason);
+  });
+  core.element.addEventListener('residual:mission-verified',({detail})=>{
+    const event=detail.event,data=event.data||{};
+    if(data.execution==='generated_artifacts'&&!acceptedBuild(data)){
+      const fail=firstFailure(data),message=`Build blocked — no artifact was accepted.\n\n${fail.title}\n\nWhy: ${fail.why}\nNext: ${fail.next}`;
+      replaceBubble(latestAssistant(chat),message);
+      const inline=root.querySelector('#mc-inline-preview');if(inline)inline.remove();
+      q('artifacts').hidden=true;q('preview').hidden=true;q('preview').replaceChildren();q('preview-status').textContent='No preview: RESIDUAL did not accept a build artifact.';
+      q('verdict').textContent=`BLOCKED · no accepted build artifact · ${fail.code}`;q('answer').textContent=message;q('run-state').textContent=`BLOCKED · ${fail.code} · inspect the explanation below and retained Evidence`;
+      explain('Build was not accepted',fail.why,fail.next,fail.code);
+      finishPipeline(false,'Build blocked',`${fail.code} · no artifact was accepted.`);
+    }else if(acceptedBuild(data)){
+      explain('Build artifact accepted','The generated bundle passed its declared mechanical contract and is trace-bound.','Interact with the sandboxed preview; code/semantic correctness remains UNKNOWN unless stronger behavioral verification is shown.','PASS');
+      finishPipeline(true,'Artifact bundle ready','Accepted files were persisted under the mission directory and the sandbox preview can now render them.');
+    }else if(data?.result?.success===false){const fail=firstFailure(data);explain('Mission finished unresolved',fail.why,fail.next,fail.code);finishPipeline(false,'Mission unresolved',`${fail.code} · no verified result was accepted.`)}
+    else finishPipeline(true,'Result trace-bound','The mission finalized with a retained result/trace binding.');
+  });
+  return {element:core.element,onOutput(text){core.onOutput(text);parseFrames(text,handleFrame)},connectProvider:core.connectProvider,clearEvidence:core.clearEvidence,destroy(){stopPipelineTimer();core.destroy()}};
 }
