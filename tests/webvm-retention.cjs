@@ -13,17 +13,23 @@ const root=path.resolve(__dirname,'..');
    const id='c-'+'a'.repeat(32),mid='m-'+'b'.repeat(32),ek='residual.chat.evidence.v1.'+id,sk='residual.chat.session.v2.'+id;
    const checks=[];const check=(name,condition)=>{if(!condition)throw Error(name);checks.push(name)};
    const tick=()=>new Promise(r=>setTimeout(r,30));
-   async function makeChain(missionId,goal='PRIVATE_MARKER'){
-    const committed=JSON.stringify({data:{goal},kind:'run_started',previous:'0'.repeat(64),seq:0,time_ns:1});
-    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(committed));
-    const root=[...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('');
-    const event=committed.replace(',"time_ns":',`,"sha256":"${root}","time_ns":`);
-    const frame=JSON.stringify({data:JSON.parse(event),kind:'evidence',mission_id:missionId});
-    return {frame,root,event:JSON.parse(event)};
+   const canonical=value=>Array.isArray(value)?`[${value.map(canonical).join(',')}]`:value&&typeof value==='object'?`{${Object.keys(value).sort().map(key=>`${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`:JSON.stringify(value);
+   const digestText=async text=>{const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));return [...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('')};
+   async function ledgerEvent(missionId,seq,kind,data,previous){
+    const committed=canonical({data,kind,previous,seq,time_ns:seq+1}),sha256=await digestText(committed);
+    const event=committed.replace(',"time_ns":',`,"sha256":"${sha256}","time_ns":`);
+    return {frame:JSON.stringify({data:JSON.parse(event),kind:'evidence',mission_id:missionId}),event:JSON.parse(event),sha256};
+   }
+   async function makeChain(missionId,goal='PRIVATE_MARKER',bundle=null,terminalSeq=1){
+    const resultBody={success:true,unresolved:{},values:bundle?{build:bundle}:{}},resultSha256=await digestText(canonical(resultBody));
+    const started=await ledgerEvent(missionId,0,'run_started',{goal},'0'.repeat(64));
+    const finished=await ledgerEvent(missionId,terminalSeq,'run_finished',{result_sha256:resultSha256,success:true},started.sha256);
+    const result=JSON.parse(canonical({...resultBody,trace_root:finished.sha256}));
+    return {frame:started.frame,frames:[started.frame,finished.frame],root:finished.sha256,event:started.event,events:[started.event,finished.event],result,resultSha256};
    }
    const chain=await makeChain(mid),frame=chain.frame,root=chain.root;
    const nullFrame=JSON.stringify({data:null,kind:'evidence',mission_id:mid});
-   const payload=()=>({mission_id:mid,frames:[frame],trace_root:root,truncated:false});
+   const payload=()=>({mission_id:mid,frames:[...chain.frames],trace_root:root,truncated:false});
    check('persist',storeEvidence(id,payload()));check('exact frame roundtrip',JSON.parse(localStorage.getItem(ek)).frames[0]===frame);
    localStorage.setItem('residual.chat.current.v2',id);localStorage.setItem(sk,JSON.stringify({version:2,id,turns:[],revision:0}));localStorage.setItem('residual.chat.index.v2',JSON.stringify([{id,title:'test'}]));
    let deferHost=false,hostRunResolve;
@@ -61,11 +67,17 @@ const root=path.resolve(__dirname,'..');
    await restore({...payload(),frames:[]},true);check('empty saved projection reports failed verification',failed()&&verdict().includes('no evidence events'));
    await restore(payload());
    check('valid complete restored chain matches recorded root',verdict().includes('Restored chain re-verified')&&verdict().includes('matches the recorded result root'));
-   check('valid complete restored chain remains renderable',document.querySelector('#mc-count').textContent==='1'&&document.querySelector('#mc-events').textContent.includes('PRIVATE_MARKER'));
+   check('valid complete restored chain remains renderable',document.querySelector('#mc-count').textContent==='2'&&document.querySelector('#mc-events').textContent.includes('PRIVATE_MARKER'));
    await restore({...payload(),trace_root:null});check('complete missing root reports failed verification',failed()&&verdict().includes('valid lowercase trace_root'));
    await restore({...payload(),trace_root:root.toUpperCase()});check('complete uppercase root reports failed verification',failed()&&verdict().includes('valid lowercase trace_root'));
    await restore({...payload(),trace_root:'0'.repeat(64)});check('complete mismatched root reports failed verification',failed()&&verdict().includes('chain head differs'));
-   await restore({...payload(),trace_root:null,truncated:true});
+   await restore({...payload(),frames:[frame],trace_root:chain.event.sha256});check('complete run_started-only projection rejects missing terminal',failed()&&verdict().includes('missing terminal run_finished'));
+   const gapped=await makeChain(mid,'GAPPED SEQUENCE',null,2);await restore({mission_id:mid,frames:gapped.frames,trace_root:gapped.root,truncated:false});
+   check('complete projection rejects noncontiguous sequence',failed()&&verdict().includes('noncontiguous sequence'));
+   const wrongFirst=await ledgerEvent(mid,0,'run_finished',{result_sha256:'0'.repeat(64),success:true},'0'.repeat(64));
+   await restore({mission_id:mid,frames:[wrongFirst.frame],trace_root:wrongFirst.sha256,truncated:false});
+   check('complete projection rejects wrong first endpoint',failed()&&verdict().includes('does not start with run_started'));
+   await restore({...payload(),frames:[frame],trace_root:null,truncated:true});
    check('valid truncated prefix succeeds without a root',verdict().includes('Restored chain re-verified'));
    check('truncated prefix retains authoritative complete-trace caveat',verdict().includes('projection truncated for storage')&&verdict().includes('guest trace.jsonl holds the complete chain'));
 
@@ -77,7 +89,7 @@ const root=path.resolve(__dirname,'..');
    }
    const emit=value=>{const decoded=JSON.stringify(value),encoded=btoa(decoded).replaceAll('+','-').replaceAll('/','_');ui.onOutput('\x1b]777;RESIDUAL;'+encoded+'\x07')};
    const bundleFor=summary=>({summary,files:[{path:'index.html',content:`<h1>${summary}</h1>`}]});
-   const completion=(missionId,traceRoot,bundle)=>({kind:'mission_finished',mission_id:missionId,data:{verification:{result_bound:true,root:traceRoot},result:{success:true,trace_root:traceRoot,values:{build:bundle},unresolved:{}},execution:'generated_artifacts',status:'passed',output:`/runs/${missionId}`,source_paths:{}}});
+   const completion=(missionId,traceRoot,bundle,boundResult=null)=>({kind:'mission_finished',mission_id:missionId,data:{verification:{result_bound:true,root:traceRoot},result:boundResult||{success:true,trace_root:traceRoot,values:{build:bundle},unresolved:{}},execution:'generated_artifacts',status:'passed',output:`/runs/${missionId}`,source_paths:{}}});
    const noCoreAcceptance=()=>document.querySelector('#mc-result').hidden&&document.querySelector('#mc-artifacts').hidden&&!document.querySelector('#mc-inline-preview');
    const noWrapperAcceptance=(missionId,marker)=>{
     const saved=JSON.parse(localStorage.getItem(sk));
@@ -98,30 +110,55 @@ const root=path.resolve(__dirname,'..');
    await tick();check('chainless completion gets explicit no-evidence rejection',failed()&&document.querySelector('#mc-run-state').textContent.includes('rejected'));
    check('chainless completion never renders or persists accepted build',noCoreAcceptance()&&noWrapperAcceptance(liveMid,chainless.summary));
 
-   liveMid=await beginMission('Tampered completion must wait');const tamperedChain=await makeChain(liveMid,'ORIGINAL EVIDENCE');
+   liveMid=await beginMission('Tampered completion must wait');const tampered=bundleFor('TAMPERED ACCEPTED BUILD'),tamperedChain=await makeChain(liveMid,'ORIGINAL EVIDENCE',tampered);
    const tamperedOuter=JSON.parse(tamperedChain.frame);tamperedOuter.data.data.goal='TAMPERED EVIDENCE';
-   const tamperedFrame=JSON.stringify({data:tamperedOuter.data,kind:'evidence',mission_id:liveMid});emit(JSON.parse(tamperedFrame));
+   const tamperedFrame=JSON.stringify({data:tamperedOuter.data,kind:'evidence',mission_id:liveMid});emit(JSON.parse(tamperedFrame));emit(JSON.parse(tamperedChain.frames[1]));
    const subtle=crypto.subtle,originalDigest=subtle.digest;let finishDigest;
    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
-   const tampered=bundleFor('TAMPERED ACCEPTED BUILD');emit(completion(liveMid,tamperedChain.root,tampered));
+   emit(completion(liveMid,tamperedChain.root,tampered,tamperedChain.result));
    check('tampered completion renders no core acceptance while digest request is pending',noCoreAcceptance());
    check('tampered completion gives wrappers no acceptance or persistence while digest is pending',noWrapperAcceptance(liveMid,tampered.summary));
    finishDigest();subtle.digest=originalDigest;await tick();
    check('tampered completion gets explicit digest-mismatch rejection',failed()&&verdict().includes('digest mismatch'));
    check('tampered completion never renders or persists accepted build',noCoreAcceptance()&&noWrapperAcceptance(liveMid,tampered.summary));
 
-   liveMid=await beginMission('Verifier exception must wait');const exceptionChain=await makeChain(liveMid,'EXCEPTION EVIDENCE');emit(JSON.parse(exceptionChain.frame));
+   liveMid=await beginMission('Forged result must match the terminal digest');
+   const originalBound=bundleFor('ORIGINAL BOUND RESULT'),forged=bundleFor('FORGED UNBOUND RESULT'),boundChain=await makeChain(liveMid,'BOUND EVIDENCE',originalBound);
+   for(const frame of boundChain.frames)emit(JSON.parse(frame));
+   const forgedCompletion=completion(liveMid,boundChain.root,forged,boundChain.result);forgedCompletion.data.result.values.build=forged;emit(forgedCompletion);await tick();
+   check('forged result gets terminal result-digest rejection',noCoreAcceptance()&&failed()&&verdict().includes('result digest differs from terminal run_finished'));
+   check('forged result never renders previews transcript persistence or lineage',noWrapperAcceptance(liveMid,forged.summary)&&!localStorage.getItem(sk).includes(originalBound.summary));
+
+   liveMid=await beginMission('Verifier exception must wait');const exceptional=bundleFor('EXCEPTION ACCEPTED BUILD'),exceptionChain=await makeChain(liveMid,'EXCEPTION EVIDENCE',exceptional);for(const frame of exceptionChain.frames)emit(JSON.parse(frame));
    let failDigest;subtle.digest=()=>new Promise((resolve,reject)=>{failDigest=()=>reject(Error('synthetic verifier failure'))});
-   const exceptional=bundleFor('EXCEPTION ACCEPTED BUILD');emit(completion(liveMid,exceptionChain.root,exceptional));
+   emit(completion(liveMid,exceptionChain.root,exceptional,exceptionChain.result));
    check('exception completion renders no core acceptance while digest request is pending',noCoreAcceptance());
    check('exception completion gives wrappers no acceptance or persistence while digest is pending',noWrapperAcceptance(liveMid,exceptional.summary));
    failDigest();subtle.digest=originalDigest;await tick();
    check('verifier exception gets explicit rejection',failed()&&verdict().includes('browser verifier exception'));
    check('verifier exception never renders or persists accepted build',noCoreAcceptance()&&noWrapperAcceptance(liveMid,exceptional.summary));
 
-   deferHost=true;liveMid=await beginMission('Valid completion uses the same proof');const acceptedChain=await makeChain(liveMid,'VERIFIED EVIDENCE');emit(JSON.parse(acceptedChain.frame));
+   async function lateEvidence(missionId,chain,tamper=false){
+    const late=await ledgerEvent(missionId,2,'verification',{status:'pass',message:'LATE VALID FRAME'},chain.root);
+    if(!tamper)return late.frame;
+    const outer=JSON.parse(late.frame);outer.data.data.message='LATE TAMPERED FRAME';return JSON.stringify(outer);
+   }
+   for(const tamper of [false,true]){
+    liveMid=await beginMission(tamper?'Late tampered evidence must reject':'Late valid evidence must reject');
+    const lateBundle=bundleFor(tamper?'LATE TAMPERED ACCEPTED BUILD':'LATE VALID ACCEPTED BUILD'),lateChain=await makeChain(liveMid,'LATE PROOF EVIDENCE',lateBundle),lateFrame=await lateEvidence(liveMid,lateChain,tamper);
+    for(const frame of lateChain.frames)emit(JSON.parse(frame));
+    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
+    emit(completion(liveMid,lateChain.root,lateBundle,lateChain.result));
+    check(`${tamper?'late tampered':'late valid'} completion is pending before the extra frame`,noCoreAcceptance()&&noWrapperAcceptance(liveMid,lateBundle.summary));
+    emit(JSON.parse(lateFrame));
+    check(`${tamper?'late tampered':'late valid'} frame rejects without joining the verified projection`,failed()&&verdict().includes('after mission_finished')&&document.querySelector('#mc-count').textContent==='2'&&!document.querySelector('#mc-events').textContent.includes(tamper?'LATE TAMPERED FRAME':'LATE VALID FRAME'));
+    finishDigest();subtle.digest=originalDigest;await tick();
+    check(`${tamper?'late tampered':'late valid'} rejection fences stale asynchronous acceptance`,noCoreAcceptance()&&noWrapperAcceptance(liveMid,lateBundle.summary)&&failed());
+   }
+
+   deferHost=true;liveMid=await beginMission('Valid completion uses the same proof');const accepted=bundleFor('VERIFIED ACCEPTED BUILD'),acceptedChain=await makeChain(liveMid,'VERIFIED EVIDENCE',accepted);for(const frame of acceptedChain.frames)emit(JSON.parse(frame));
    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
-   const accepted=bundleFor('VERIFIED ACCEPTED BUILD');emit(completion(liveMid,acceptedChain.root,accepted));
+   emit(completion(liveMid,acceptedChain.root,accepted,acceptedChain.result));
    check('valid completion renders no core acceptance before its digest resolves',noCoreAcceptance());
    check('valid completion gives wrappers no acceptance or persistence before proof',noWrapperAcceptance(liveMid,accepted.summary));
    hostRunResolve();deferHost=false;await tick();
@@ -130,19 +167,23 @@ const root=path.resolve(__dirname,'..');
    check('valid completion renders core result artifacts and inline preview only after proof',!document.querySelector('#mc-result').hidden&&!document.querySelector('#mc-artifacts').hidden&&!!document.querySelector('#mc-inline-preview'));
    check('engineer consumes core verified completion event',document.querySelector('#mc-chat').textContent.includes('Artifact bundle ready'));
    const acceptedState=JSON.parse(localStorage.getItem(sk));check('world persists accepted build only after core proof',acceptedState.continueFrom===liveMid&&acceptedState.lastBuildMission===liveMid&&acceptedState.lastBundle.summary===accepted.summary);
-   const savedEvidence=JSON.parse(localStorage.getItem(ek));check('world persists evidence only after core proof',savedEvidence.mission_id===liveMid&&savedEvidence.trace_root===acceptedChain.root&&savedEvidence.frames.length===1);
+   const savedEvidence=JSON.parse(localStorage.getItem(ek));check('world persists evidence only after core proof',savedEvidence.mission_id===liveMid&&savedEvidence.trace_root===acceptedChain.root&&savedEvidence.frames.length===2&&savedEvidence.frames.every((frame,index)=>frame===acceptedChain.frames[index]));
    check('accepted live completion keeps authoritative guest trace caveat',verdict().includes('guest trace.jsonl and verify-trace remain authoritative'));
+   let downloadBlob;const createObjectURL=URL.createObjectURL;URL.createObjectURL=blob=>{downloadBlob=blob;return createObjectURL.call(URL,blob)};document.querySelector('#mc-download').click();await tick();URL.createObjectURL=createObjectURL;
+   const downloaded=JSON.parse(await downloadBlob.text());
+   check('download contains only the exact verified result and proof frames',downloaded.summary.result.values.build.summary===accepted.summary&&downloaded.summary.result.trace_root===acceptedChain.root&&downloaded.projection_frames.length===2&&downloaded.projection_frames.every((frame,index)=>frame===acceptedChain.frames[index]));
+   check('download terminal event carries the verified result digest',downloaded.events.length===2&&downloaded.events[0].kind==='run_started'&&downloaded.events[1].kind==='run_finished'&&downloaded.events[1].data.result_sha256===acceptedChain.resultSha256);
    ui.destroy();
    const {mountMissionControl:mountCore}=await import('/demo/vm/mission-control.js');
    let coreUi=mountCore({ready:()=>true,focus(){},run(){},mailbox(){}});
-   const fencedMid='m-'+'c'.repeat(32),fencedChain=await makeChain(fencedMid,'FENCED EVIDENCE');
+   const fenced=bundleFor('FENCED ACCEPTED BUILD'),fencedMid='m-'+'c'.repeat(32),fencedChain=await makeChain(fencedMid,'FENCED EVIDENCE',fenced);
    const emitCore=value=>{const decoded=JSON.stringify(value),encoded=btoa(decoded).replaceAll('+','-').replaceAll('/','_');coreUi.onOutput('\x1b]777;RESIDUAL;'+encoded+'\x07')};
-   emitCore({kind:'mission_started',mission_id:fencedMid,data:{}});emitCore(JSON.parse(fencedChain.frame));
+   emitCore({kind:'mission_started',mission_id:fencedMid,data:{}});for(const frame of fencedChain.frames)emitCore(JSON.parse(frame));
    subtle.digest=(...args)=>new Promise((resolve,reject)=>{finishDigest=()=>originalDigest.apply(subtle,args).then(resolve,reject)});
-   const fenced=bundleFor('FENCED ACCEPTED BUILD');emitCore(completion(fencedMid,fencedChain.root,fenced));coreUi.clearEvidence();finishDigest();subtle.digest=originalDigest;await tick();
+   emitCore(completion(fencedMid,fencedChain.root,fenced,fencedChain.result));coreUi.clearEvidence();finishDigest();subtle.digest=originalDigest;await tick();
    check('clear generation fences delayed proof from repainting accepted presentation',noCoreAcceptance()&&document.querySelector('#mc-events').textContent===''&&!document.querySelector('#mc-chat').textContent.includes(fenced.summary));
    coreUi.destroy();return checks;
   });
-  assert.equal(result.length,53);console.log(JSON.stringify({passed:result.length,checks:result}));
+  assert.equal(result.length,66);console.log(JSON.stringify({passed:result.length,checks:result}));
  }finally{if(browser)await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
