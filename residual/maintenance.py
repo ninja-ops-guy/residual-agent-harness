@@ -194,6 +194,7 @@ def doctor_report() -> dict:
         "source_repo": install.repo_path,
         "installed_vcs_commit": install.vcs_commit,
         **facts,
+        "git_available": git_available,
         "update_channel": "repository-main",
         "data_directory": str(data_dir),
         "state_directory_exists": data_dir.exists(),
