@@ -21,6 +21,11 @@ REPOSITORY = "https://github.com/ninja-ops-guy/residual-agent-harness.git"
 DEFAULT_BRANCH = "main"
 COMMAND_TIMEOUT_S = 120
 _HEX_COMMIT = frozenset("0123456789abcdef")
+_GIT_TRANSPORT_ENV_ALLOWLIST = frozenset({
+    "GIT_ASKPASS",
+    "GIT_HTTP_PROXY_AUTHMETHOD",
+    "GIT_HTTP_USER_AGENT",
+})
 
 
 @dataclass(frozen=True)
@@ -127,7 +132,9 @@ def _is_commit(value: object) -> bool:
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> str:
-    return _run(["git", "-C", str(repo), *args], check=check).stdout.strip()
+    return _run(
+        ["git", "-C", str(repo), *args], check=check, env=_isolated_git_env(),
+    ).stdout.strip()
 
 
 def _git_facts(repo: Path) -> dict:
@@ -240,9 +247,15 @@ def _target_ref(version: str | None) -> tuple[str, str]:
 
 
 def _isolated_git_env() -> dict[str, str]:
-    # Do not let repository, object, index, config, tracing, or command overrides
-    # redirect verification into an existing repository or disclose its output.
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    # Supported configuration boundary: caller repository/global/system Git
+    # config and URL rewrites are intentionally ignored. Standard process
+    # proxy/TLS/SSH settings survive, but GIT_* is limited to explicit
+    # transport/auth settings; repository, object, index, config, tracing, and
+    # command overrides must never redirect verification or disclose output.
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith("GIT_") or key.upper() in _GIT_TRANSPORT_ENV_ALLOWLIST
+    }
     env.update({
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -256,26 +269,31 @@ def _remote_target(remote: str, ref: str) -> str:
         raise ContractError("git is required for update checks")
     env = _isolated_git_env()
     peeled = ref + "^{}"
-    proc = _run(["git", "ls-remote", "--exit-code", remote, ref, peeled], env=env)
-    rows = {}
-    for line in proc.stdout.splitlines():
-        if not line.strip():
-            continue
-        fields = line.split()
-        if len(fields) != 2 or fields[1] not in {ref, peeled} or fields[1] in rows:
-            raise ContractError("update target response was ambiguous")
-        rows[fields[1]] = fields[0]
-    if peeled in rows and (ref not in rows or not ref.startswith("refs/tags/")):
-        raise ContractError("update target response was ambiguous")
-    target = rows.get(peeled, rows.get(ref))
-    if not _is_commit(target) or any(not _is_commit(value) for value in rows.values()):
-        raise ContractError("requested update target was not a resolved commit")
-
-    # A remote ref name is not an object identity, and a 40-character object ID
-    # may name a tree, blob, or tag. Fetch only the resolved object into a
-    # disposable repository before trusting its actual type as an update target.
+    # Initialize first and control the working directory for every operation.
+    # Otherwise ls-remote can consume the caller's local url.*.insteadOf rules
+    # and verify a stale redirect while the later fetch uses the official URL.
     with tempfile.TemporaryDirectory(prefix="residual-update-") as tmp:
-        _run(["git", "init", "--quiet", "--object-format=sha1", tmp], env=env)
+        _run(["git", "-C", tmp, "init", "--quiet", "--object-format=sha1"], env=env)
+        proc = _run([
+            "git", "-C", tmp, "ls-remote", "--exit-code", remote, ref, peeled,
+        ], env=env)
+        rows = {}
+        for line in proc.stdout.splitlines():
+            if not line.strip():
+                continue
+            fields = line.split()
+            if len(fields) != 2 or fields[1] not in {ref, peeled} or fields[1] in rows:
+                raise ContractError("update target response was ambiguous")
+            rows[fields[1]] = fields[0]
+        if peeled in rows and (ref not in rows or not ref.startswith("refs/tags/")):
+            raise ContractError("update target response was ambiguous")
+        target = rows.get(peeled, rows.get(ref))
+        if not _is_commit(target) or any(not _is_commit(value) for value in rows.values()):
+            raise ContractError("requested update target was not a resolved commit")
+
+        # A remote ref name is not an object identity, and a 40-character object ID
+        # may name a tree, blob, or tag. Fetch only the resolved object into the
+        # disposable repository before trusting its actual type as an update target.
         _run([
             "git", "-C", tmp, "fetch", "--quiet", "--depth=1", "--no-tags", remote, target,
         ], env=env)
@@ -342,9 +360,11 @@ def perform_update(*, version: str | None = None) -> dict:
             raise ContractError("version-pinned update is not supported for a live source checkout; use a clean release checkout")
 
         # Fetch and merge the already-resolved immutable object, not a mutable
-        # branch name or a FETCH_HEAD that a moved ref could redefine.
-        _run(["git", "-C", str(repo), "fetch", "--quiet", remote, target])
-        _run(["git", "-C", str(repo), "merge", "--ff-only", target])
+        # branch name or a FETCH_HEAD that a moved ref could redefine. Source
+        # mutation must be as isolated from inherited Git redirection as facts.
+        env = _isolated_git_env()
+        _run(["git", "-C", str(repo), "fetch", "--quiet", remote, target], env=env)
+        _run(["git", "-C", str(repo), "merge", "--ff-only", target], env=env)
         after = _git(repo, "rev-parse", "HEAD")
         if after != target:
             raise ContractError("updated source does not match the resolved remote target")
